@@ -19,13 +19,10 @@ def write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
-def assert_csv(path: Path, minimum_rows: int) -> pd.DataFrame:
+def assert_csv(path: Path, minimum_rows: int, expected_columns: list[str]) -> pd.DataFrame:
     frame = pd.read_csv(path)
     assert len(frame) >= minimum_rows, f"{path.name}: expected at least {minimum_rows} rows, got {len(frame)}"
-    assert "series" in frame.columns
-    assert any(column in frame.columns for column in ("x", "y", "z"))
-    assert "source_file" not in frame.columns, "default CSV must stay data-focused"
-    assert "pixel_x" not in frame.columns, "pixel diagnostics require --details"
+    assert list(frame.columns) == expected_columns, f"{path.name}: unexpected columns {list(frame.columns)}"
     return frame
 
 
@@ -54,23 +51,28 @@ def main() -> None:
 
         points_csv = root / "points.csv"
         digitize.run_points(Namespace(config=str(chart_config_path), image=str(chart_path), output=str(points_csv), overlay=str(root / "points-overlay.png")))
-        assert_csv(points_csv, 3)
+        assert_csv(points_csv, 3, ["x", "red"])
 
         curve_csv = root / "curve.csv"
         digitize.run_curve(Namespace(config=str(chart_config_path), image=str(chart_path), output=str(curve_csv), overlay=str(root / "curve-overlay.png")))
-        assert_csv(curve_csv, 10)
+        assert_csv(curve_csv, 10, ["x", "red"])
 
         bars_csv = root / "bars.csv"
         digitize.run_points(Namespace(config=str(chart_config_path), image=str(chart_path), output=str(bars_csv), overlay=str(root / "bars-overlay.png")), True)
-        bars = assert_csv(bars_csv, 3)
-        assert bars["y_low"].notna().sum() >= 3
+        bars = assert_csv(bars_csv, 3, ["x", "red", "red_y_low", "red_y_high"])
+        assert bars["red_y_low"].notna().sum() >= 3
 
         observations = pd.DataFrame({"series": ["red"], "pixel_x": [130], "pixel_y": [115], "pixel_uncertainty_x": [1.0], "pixel_uncertainty_y": [1.0]})
         observations_path = root / "observations.csv"
         observations.to_csv(observations_path, index=False)
         manual_csv = root / "manual.csv"
         digitize.run_manual(Namespace(config=str(chart_config_path), input=str(observations_path), output=str(manual_csv), image=str(chart_path), overlay=str(root / "manual-overlay.png")))
-        assert_csv(manual_csv, 1)
+        assert_csv(manual_csv, 1, ["x", "red"])
+
+        detailed_csv = root / "manual-details.csv"
+        digitize.run_manual(Namespace(config=str(chart_config_path), input=str(observations_path), output=str(detailed_csv), image=str(chart_path), overlay=None, details=True))
+        detailed = pd.read_csv(detailed_csv)
+        assert set(digitize.OUTPUT_COLUMNS).issubset(detailed.columns)
 
         # Regression: two close colors, close curves, and a fully covered point
         # at the shared (0, 0) origin. Both series must retain five samples.
@@ -103,14 +105,12 @@ def main() -> None:
         write_json(overlap_config_path, overlap_config)
         overlap_csv = root / "near-color-overlap.csv"
         digitize.run_points(Namespace(config=str(overlap_config_path), image=str(overlap_path), output=str(overlap_csv), overlay=str(root / "near-color-overlap-overlay.png")))
-        overlap_frame = assert_csv(overlap_csv, 10)
-        counts = overlap_frame.groupby("series").size().to_dict()
-        assert counts == {"A": 5, "B": 5}, f"unexpected recovered counts: {counts}\n{overlap_frame[['series', 'point_id', 'x', 'y', 'inferred']].to_string(index=False)}"
+        overlap_frame = assert_csv(overlap_csv, 5, ["x", "A", "B"])
+        assert len(overlap_frame) == 5
         origin = overlap_frame[np.isclose(overlap_frame["x"], 0.0, atol=0.08)]
-        assert set(origin["series"]) == {"A", "B"}
-        assert origin["inferred"].astype(str).str.lower().isin({"true", "1"}).any()
-        x_one = overlap_frame[np.isclose(overlap_frame["x"], 1.0, atol=0.08)].set_index("series")
-        assert x_one.loc["B", "y"] > x_one.loc["A", "y"], "near-color series were swapped"
+        assert len(origin) == 1 and np.isclose(origin.iloc[0]["A"], 0.0) and np.isclose(origin.iloc[0]["B"], 0.0)
+        x_one = overlap_frame[np.isclose(overlap_frame["x"], 1.0, atol=0.08)].iloc[0]
+        assert x_one["B"] > x_one["A"], "near-color series were swapped"
 
         auto_config = dict(overlap_config)
         auto_config.pop("sampling")
@@ -118,18 +118,17 @@ def main() -> None:
         write_json(auto_config_path, auto_config)
         auto_csv = root / "near-color-auto.csv"
         digitize.run_points(Namespace(config=str(auto_config_path), image=str(overlap_path), output=str(auto_csv), overlay=str(root / "near-color-auto-overlay.png")))
-        auto_frame = assert_csv(auto_csv, 10)
-        auto_counts = auto_frame.groupby("series").size().to_dict()
-        assert auto_counts == {"A": 5, "B": 5}, f"automatic counts: {auto_counts}\n{auto_frame[['series', 'x', 'y', 'inferred']].to_string(index=False)}"
+        auto_frame = assert_csv(auto_csv, 5, ["x", "A", "B"])
+        assert len(auto_frame) == 5
         auto_origin = auto_frame[np.isclose(auto_frame["x"], 0.0, atol=0.08)]
-        assert set(auto_origin["series"]) == {"A", "B"}, "automatic shared-origin recovery failed"
+        assert len(auto_origin) == 1 and auto_origin[["A", "B"]].notna().all(axis=None), "automatic shared-origin recovery failed"
 
         overlap_curve_csv = root / "near-color-curve.csv"
         digitize.run_curve(Namespace(config=str(overlap_config_path), image=str(overlap_path), output=str(overlap_curve_csv), overlay=str(root / "near-color-curve-overlay.png")))
-        overlap_curve = assert_csv(overlap_curve_csv, 20)
-        near_two = overlap_curve[np.isclose(overlap_curve["x"], 2.0, atol=0.12)].groupby("series")["y"].median()
-        assert set(near_two.index) == {"A", "B"}
-        assert near_two["B"] > near_two["A"], "near-color curve continuity swapped series identity"
+        overlap_curve = assert_csv(overlap_curve_csv, 20, ["x", "A", "B"])
+        near_two = overlap_curve[np.isclose(overlap_curve["x"], 2.0, atol=0.12)]
+        assert len(near_two) > 0
+        assert near_two["B"].median() > near_two["A"].median(), "near-color curve continuity swapped series identity"
 
         heatmap = np.full((220, 320, 3), 255, dtype=np.uint8)
         for y in range(20, 181):
@@ -152,7 +151,7 @@ def main() -> None:
         write_json(heat_config_path, heat_config)
         heat_csv = root / "heat.csv"
         digitize.run_heatmap(Namespace(config=str(heat_config_path), image=str(heatmap_path), output=str(heat_csv), overlay=str(root / "heat-overlay.png")))
-        assert_csv(heat_csv, 80)
+        assert_csv(heat_csv, 80, ["x", "y", "z"])
 
     print("All image-data-reading smoke tests passed")
 

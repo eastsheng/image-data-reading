@@ -9,14 +9,21 @@ Return the data and only the information needed to judge it. Do not turn the res
 
 ## Default deliverable
 
-Save one compact CSV per figure or panel. Include only applicable columns:
+Save one value-only CSV per figure or panel.
 
-- identifiers: `series`, `point_id`;
-- values: `x`, `y`, `z` and visible error/interval bounds;
-- necessary quality fields: `uncertainty_*`, `inferred`, `confidence`;
-- `notes` only for reconstructed or genuinely ambiguous values.
+For plots whose series share an x-axis, always use wide format:
 
-Do not include empty columns, source paths, pixel coordinates, calibration internals, or method names unless the user requests diagnostics. Generate a QA overlay for checking, but keep the user-facing response to the CSV link and a one-line warning only when inferred values exist. Use `--details` only on request.
+```text
+x,series_A,series_A_y_low,series_A_y_high,series_B,series_B_y_low,series_B_y_high
+```
+
+- The first column is the shared `x` value.
+- Each series occupies one y-value column named from its legend label.
+- If visible error bars exist, place their endpoint columns directly after that series as `<series>_y_low` and `<series>_y_high`. Add `<series>_x_low` and `<series>_x_high` only for horizontal error bars.
+- Omit error columns when the plot has no corresponding errors.
+- For heatmaps, save only `x,y,z`, plus `z_low,z_high` only for interval-valued color bands.
+
+Do not put `series`, `point_id`, uncertainty, confidence, inference flags, notes, pixel coordinates, source paths, or method names in the default CSV. Keep those internally for QA and expose them only with `--details`. Generate a QA overlay for checking, but keep the user-facing response concise.
 
 ## Extraction order
 
@@ -49,10 +56,10 @@ For point and point-line plots:
 2. Check every series at every expected x position.
 3. Snap clipped boundary markers to the expected grid and remove duplicate line fragments.
 4. For a missing point, estimate y from bracketing points; at a boundary use conservative one-sided extrapolation.
-5. If another series occupies the predicted location, export the hidden point with `inferred=true` and expanded uncertainty.
+5. If another series occupies the predicted location, reconstruct the hidden point and place its value in that series column. Retain its inference status internally for QA rather than adding metadata columns to the primary CSV.
 6. Detect a shared `(0, 0)` origin automatically when both axes start at zero and the visible top marker lies at the lower-left boundary. Prefer explicit `shared_origin: true` when the plot design is known.
 
-Use `shared_x`, `expected_x`, and `shared_origin` for reliable reconstruction. A reconstructed point is a digitized estimate, not author-supplied raw data.
+Use `shared_x`, `expected_x`, and `shared_origin` for reliable reconstruction. A reconstructed point is a digitized estimate, not author-supplied raw data; mention this briefly outside the CSV when it occurs.
 
 ## Accuracy controls
 
@@ -68,6 +75,6 @@ Confidence guide: `0.90–1.00` direct and clear; `0.70–0.89` mild blur/deblen
 
 ## Helper modes
 
-Use `scripts/digitize.py` with `points`, `curve`, `errorbars`, `heatmap`, or `manual`. Automatic modes produce compact CSV by default. Run `scripts/self_test.py` after modifying the skill.
+Use `scripts/digitize.py` with `points`, `curve`, `errorbars`, `heatmap`, or `manual`. Automatic modes produce value-only wide CSV by default. Run `scripts/self_test.py` after modifying the skill.
 
 Stop rather than fabricate values when axes cannot be calibrated, a required colorbar is absent, or no visual/structural constraint supports a hidden value.

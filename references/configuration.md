@@ -93,7 +93,7 @@ python scripts/digitize.py errorbars --image figure.png --config config.json --o
 
 The point detector removes thin connecting lines with a marker-sized morphological opening, then estimates component centroids. Supply a realistic `marker_diameter_px`. The curve tracker samples the median masked y coordinate per x column and reports ambiguous multi-branch columns with lower confidence.
 
-CSV output is compact by default. Add `--details` only when pixel coordinates, source paths, method names, and calibration diagnostics are needed.
+CSV output is value-only and wide by default. Shared-x plots are exported as `x,<series 1>,<series 1 errors>,<series 2>,...`. Add `--details` only when the original diagnostic long table is explicitly needed.
 
 ## Heatmap configuration
 

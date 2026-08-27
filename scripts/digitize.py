@@ -28,14 +28,6 @@ OUTPUT_COLUMNS = [
     "axis_scale_y",
 ]
 
-SLIM_COLUMN_ORDER = [
-    "series", "point_id", "row", "column", "x", "y", "z",
-    "x_low", "x_high", "y_low", "y_high", "z_low", "z_high",
-    "uncertainty_x", "uncertainty_y", "uncertainty_z",
-    "inferred", "confidence", "notes",
-]
-
-
 def fail(message: str) -> None:
     raise ValueError(message)
 
@@ -152,31 +144,107 @@ def complete_record(record: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def has_value(series: pd.Series) -> bool:
-    for value in series:
-        if pd.isna(value):
-            continue
-        if isinstance(value, str) and not value.strip():
-            continue
-        return True
-    return False
+def record_score(record: dict[str, Any]) -> tuple[int, float]:
+    inferred = str(record.get("inferred", False)).lower() in {"true", "1"}
+    try:
+        confidence = float(record.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return (0 if inferred else 1, confidence)
 
 
-def write_csv(records: list[dict[str, Any]], output: str, detailed: bool = False) -> None:
+def core_data_frame(
+    records: list[dict[str, Any]],
+    config: dict[str, Any] | None = None,
+    use_expected_x: bool = True,
+) -> pd.DataFrame:
+    """Return only plot values: a shared x column and one column per series."""
+    config = config or {}
+    has_z = any(record.get("z", "") not in {"", None} and not pd.isna(record.get("z")) for record in records)
+    if has_z:
+        columns = ["x", "y", "z"]
+        for name in ("z_low", "z_high"):
+            if any(record.get(name, "") not in {"", None} and not pd.isna(record.get(name)) for record in records):
+                columns.append(name)
+        frame = pd.DataFrame([{column: record.get(column, "") for column in columns} for record in records])
+        return frame.sort_values([column for column in ("y", "x") if column in frame.columns], kind="stable").reset_index(drop=True)
+
+    series_order = [str(series.get("name", "series")) for series in config.get("series", [])]
+    for record in records:
+        name = str(record.get("series", "series"))
+        if name not in series_order:
+            series_order.append(name)
+    if len(series_order) != len(set(series_order)):
+        fail("Series names must be unique for wide CSV output")
+
+    expected_x = config.get("sampling", {}).get("expected_x") if use_expected_x else None
+    groups: dict[tuple[str, float], dict[str, Any]] = {}
+    for record in records:
+        if record.get("x", "") in {"", None} or pd.isna(record.get("x")):
+            continue
+        x_value = float(record["x"])
+        if expected_x:
+            output_x = float(min(expected_x, key=lambda value: abs(float(value) - x_value)))
+            key = ("expected", output_x)
+        elif record.get("pixel_x", "") not in {"", None} and not pd.isna(record.get("pixel_x")):
+            key = ("pixel", round(float(record["pixel_x"]), 3))
+            output_x = x_value
+        else:
+            key = ("value", round(x_value, 12))
+            output_x = x_value
+        group = groups.setdefault(key, {"x_values": [], "records": {}})
+        group["x_values"].append(output_x)
+        series_name = str(record.get("series", "series"))
+        previous = group["records"].get(series_name)
+        if previous is None or record_score(record) > record_score(previous):
+            group["records"][series_name] = record
+
+    error_fields = [
+        ("y_low", "y_low"), ("y_high", "y_high"),
+        ("x_low", "x_low"), ("x_high", "x_high"),
+    ]
+    present_errors = {
+        (series_name, field): any(
+            record.get("series", "series") == series_name
+            and record.get(field, "") not in {"", None}
+            and not pd.isna(record.get(field))
+            for record in records
+        )
+        for series_name in series_order for field, _ in error_fields
+    }
+    rows: list[dict[str, Any]] = []
+    for group in groups.values():
+        row: dict[str, Any] = {"x": float(np.median(group["x_values"]))}
+        for series_name in series_order:
+            record = group["records"].get(series_name)
+            row[series_name] = "" if record is None else record.get("y", "")
+            for field, suffix in error_fields:
+                if present_errors[(series_name, field)]:
+                    row[f"{series_name}_{suffix}"] = "" if record is None else record.get(field, "")
+        rows.append(row)
+    columns = ["x"]
+    for series_name in series_order:
+        columns.append(series_name)
+        for field, suffix in error_fields:
+            if present_errors[(series_name, field)]:
+                columns.append(f"{series_name}_{suffix}")
+    return pd.DataFrame(rows, columns=columns).sort_values("x", kind="stable").reset_index(drop=True)
+
+
+def write_csv(
+    records: list[dict[str, Any]],
+    output: str,
+    detailed: bool = False,
+    config: dict[str, Any] | None = None,
+    use_expected_x: bool = True,
+) -> None:
     if not records:
         fail("No values were extracted; adjust calibration/segmentation or use manual mode")
     full_frame = pd.DataFrame([complete_record(record) for record in records], columns=OUTPUT_COLUMNS)
     if detailed:
         frame = full_frame
     else:
-        columns = [column for column in SLIM_COLUMN_ORDER if column in full_frame and has_value(full_frame[column])]
-        # Constant false inference flags and empty notes are noise. Keep the flag
-        # only when at least one value was reconstructed.
-        if "inferred" in columns and not full_frame["inferred"].astype(str).str.lower().isin({"true", "1"}).any():
-            columns.remove("inferred")
-        if "notes" in columns and not has_value(full_frame["notes"]):
-            columns.remove("notes")
-        frame = full_frame[columns]
+        frame = core_data_frame(records, config, use_expected_x)
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(path, index=False, encoding="utf-8")
@@ -616,7 +684,7 @@ def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
             if errorbars and record.get("x_low", "") != "":
                 x_pixels = record.pop("_error_x_pixels")
                 cv2.line(overlay, (x_pixels[0], int(round(py))), (x_pixels[1], int(round(py))), color, 1)
-    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)))
+    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
     write_overlay(overlay, args.overlay)
 
 
@@ -759,7 +827,7 @@ def run_curve(args: argparse.Namespace) -> None:
             records.append(record)
             color = (0, 165, 255) if sample["inferred"] else (0, 255, 0)
             cv2.circle(overlay, (int(round(sample["pixel_x"])), int(round(sample["pixel_y"]))), 2, color, -1)
-    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)))
+    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config, False)
     write_overlay(overlay, args.overlay)
 
 
@@ -802,7 +870,7 @@ def run_manual(args: argparse.Namespace) -> None:
         if image is not None:
             color = (0, 165, 255) if bool(record.get("inferred", False)) else (0, 255, 0)
             cv2.circle(overlay, (int(round(px)), int(round(py))), 4, color, 1)
-    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)))
+    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
     if image is not None:
         write_overlay(overlay, args.overlay)
 
@@ -876,7 +944,7 @@ def run_heatmap(args: argparse.Namespace) -> None:
             records.append(record)
             color = (0, 0, 255) if distance > tolerance else (0, 255, 0)
             cv2.circle(overlay, (int(round(px)), int(round(py))), 1, color, -1)
-    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)))
+    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
     write_overlay(overlay, args.overlay)
 
 

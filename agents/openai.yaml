@@ -1,4 +1,4 @@
 interface:
   display_name: "Image Data Reading"
   short_description: "Extract accurate, compact CSV data from academic figures"
-  default_prompt: "Use $image-data-reading to extract a compact CSV, recover supported occluded points, separate near-color series, and flag every inferred value."
+  default_prompt: "Use $image-data-reading to extract a value-only wide CSV with x first, one column per series, and adjacent error-bound columns when present."
