@@ -1,4 +1,4 @@
 interface:
   display_name: "Image Data Reading"
-  short_description: "Extract chart and heatmap values from academic figures into CSV"
-  default_prompt: "Extract quantitative data from the supplied academic figure, validate it visually, and save the results as CSV with uncertainty and inference flags."
+  short_description: "Extract accurate, compact CSV data from academic figures"
+  default_prompt: "Use $image-data-reading to extract a compact CSV, recover supported occluded points, separate near-color series, and flag every inferred value."

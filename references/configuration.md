@@ -12,15 +12,68 @@ The helper uses JSON so calibration and detection decisions remain auditable.
   "x_axis": {"min": 0.0, "max": 10.0, "scale": "linear"},
   "y_axis": {"min": 0.001, "max": 100.0, "scale": "log10"},
   "series": [
-    {"name": "sample A", "color": "#D62728", "tolerance": 32, "marker_diameter_px": 10}
+    {"name": "sample A", "color": "#D62728", "tolerance": 32, "marker_diameter_px": 10},
+    {"name": "sample B", "color": "#E24A33", "tolerance": 32, "marker_diameter_px": 10}
   ],
-  "detection": {"blur_px": 1.0, "min_area_px": 8, "curve_step_px": 4, "max_gap_px": 12}
+  "sampling": {
+    "expected_x": [0, 2, 4, 6, 8, 10],
+    "shared_x": true,
+    "shared_origin": true
+  },
+  "detection": {
+    "blur_px": 1.0,
+    "color_margin": 6,
+    "min_area_px": 8,
+    "curve_step_px": 4,
+    "max_gap_px": 12
+  }
 }
 ```
 
 `plot_bbox` is `[left, top, right, bottom]` at the inner data rectangle in original-image pixels. Supported axis scales are `linear`, `log10`, and `ln`. Add `"reversed": true` when an axis runs in reverse.
 
 Colors are RGB hex values sampled from the series. `tolerance` is approximate Euclidean distance in OpenCV Lab space. Start around 20–35 for clean images and increase cautiously for compression or antialiasing. A large tolerance can absorb axes, labels, or neighboring series.
+
+## Near-color series
+
+All configured series are classified together. Each strong pixel belongs only to its nearest Lab target; `color_margin` is the required separation from the second-best target. The margin is automatically reduced when target colors themselves are close. Ambiguous pixels are used only when local curve continuity supports the assignment.
+
+When a hexadecimal legend color does not match the rasterized curve, sample clean pixels from the actual plot:
+
+```json
+{
+  "name": "sample A",
+  "color": "#D62728",
+  "sample_pixels": [[420, 318], [615, 270]],
+  "tolerance": 28,
+  "marker_diameter_px": 10
+}
+```
+
+Choose sample pixels away from crossings, markers of other series, gridlines, and text.
+
+## Hidden and covered points
+
+`points` and `errorbars` modes recover expected samples that are covered by a foreground series. Prefer an explicit sampling grid:
+
+```json
+"sampling": {
+  "expected_x": [0, 1, 2, 3, 4],
+  "shared_x": true,
+  "shared_origin": true,
+  "recover_occluded": true,
+  "one_point_per_x": true
+}
+```
+
+- `expected_x`: real x values expected for every series.
+- `shared_x`: series use the same x-grid. If omitted, the script enables it only when enough visible x clusters agree across series.
+- `shared_origin`: use a common `(0, 0)` start. The value `"auto"` is the default and requires visible lower-left evidence.
+- `recover_occluded`: reconstruct missing samples using interpolation/extrapolation and foreground-cover evidence; default `true`.
+- `recover_all_missing`: also reconstruct expected positions without visible cover evidence; default `false` and should be used cautiously.
+- `one_point_per_x`: snap clipped centroids to the grid and suppress line-fragment duplicates; default `true`.
+
+Recovered rows are marked `inferred=true`, carry lower confidence, and include larger extraction uncertainty.
 
 ## Manual observations
 
@@ -39,6 +92,8 @@ python scripts/digitize.py errorbars --image figure.png --config config.json --o
 ```
 
 The point detector removes thin connecting lines with a marker-sized morphological opening, then estimates component centroids. Supply a realistic `marker_diameter_px`. The curve tracker samples the median masked y coordinate per x column and reports ambiguous multi-branch columns with lower confidence.
+
+CSV output is compact by default. Add `--details` only when pixel coordinates, source paths, method names, and calibration diagnostics are needed.
 
 ## Heatmap configuration
 

@@ -3,16 +3,19 @@
 ## Scatter and isolated markers
 
 1. Mask the plot interior and remove known grid/axis colors.
-2. Segment each series in Lab or HSV space. Combine color with marker shape when colors are close.
+2. Segment all series jointly. Assign a strong pixel only to its nearest Lab target when the second-best margin is sufficient; retain low-margin pixels as ambiguous candidates.
 3. Remove thin line segments using an opening kernel smaller than the marker body.
 4. Estimate centers from connected components, ellipse/circle fits, or template correlation.
 5. For touching markers, estimate the component's marker count from area and local distance-transform peaks. Keep alternative centers if the split is unstable.
+6. Build a shared x-grid across series. At every expected x, explicitly check for a missing marker hidden by a foreground marker or line.
 
 The centroid of a clipped marker is biased. Prefer a circle/ellipse fit to the visible perimeter or symmetry completion and mark it inferred.
 
+When a hidden point is expected at a shared x, estimate its y from neighboring points. If another series occupies that predicted location, retain the hidden point as an inferred row. At a lower-left `(0, 0)` start, use shared-origin evidence and one-sided continuity rather than dropping the covered series.
+
 ## Curves and dashed lines
 
-Track a curve as a path rather than independent pixels. A useful cost combines color distance, local ridge strength, slope change, and curvature. Dashed segments should be connected using dash period and local tangent, not a global smooth curve. At crossings, preserve identity using color, incoming direction, dash/marker style, and continuity on both sides.
+Track a curve as a path rather than independent pixels. A useful cost combines exclusive color ownership, local ridge strength, slope change, and curvature. Near-color ambiguous pixels must be assigned by the predicted local path, not by independent thresholds. Dashed segments should be connected using dash period and local tangent, not a global smooth curve. At crossings, preserve identity using incoming direction, dash/marker style, and continuity on both sides.
 
 If a thick curve spans several pixels, use its centerline and set pixel uncertainty to at least half the stroke width. For a vertical or multi-valued curve, parameterize by path length or swap axes rather than forcing one y per x.
 

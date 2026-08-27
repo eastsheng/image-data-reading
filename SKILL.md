@@ -1,86 +1,73 @@
 ---
 name: image-data-reading
-description: Extract quantitative values from academic figures—including scatter plots, line and point-line plots, error bars, and heatmaps/contour maps—and save calibrated, quality-checked CSV data. Use when source data are unavailable and values must be digitized from PDF pages or raster images, including blurred, compressed, overlapping, or partially occluded graphics.
+description: Extract quantitative values from academic figures—including scatter, point-line, curve, error-bar, heatmap, and contour images—and save a compact calibrated CSV. Use when data must be recovered from clear, blurred, near-color, overlapping, or partially occluded plots.
 ---
 
 # Image Data Reading
 
-Recover the values supported by the figure, not values merely suggested by the surrounding paper. Prefer direct measurements; use constrained inference only where pixels are missing or inseparable, and label every inferred value.
+Return the data and only the information needed to judge it. Do not turn the result into a long report.
 
-## Required outputs
+## Default deliverable
 
-For each requested figure or panel, produce:
+Save one compact CSV per figure or panel. Include only applicable columns:
 
-1. One tidy CSV following [references/csv-schema.md](references/csv-schema.md).
-2. A QA overlay showing the plot boundary, detected samples, series assignment, and inferred segments/points in a visibly different style.
-3. A short extraction note recording the source, panel, axis types and limits, extraction method, ambiguous regions, and any assumptions about error bars or color scales.
+- identifiers: `series`, `point_id`;
+- values: `x`, `y`, `z` and visible error/interval bounds;
+- necessary quality fields: `uncertainty_*`, `inferred`, `confidence`;
+- `notes` only for reconstructed or genuinely ambiguous values.
 
-Do not describe digitized or inferred values as the authors' original raw data. A raster figure has finite resolution; even a visually exact match has extraction uncertainty.
+Do not include empty columns, source paths, pixel coordinates, calibration internals, or method names unless the user requests diagnostics. Generate a QA overlay for checking, but keep the user-facing response to the CSV link and a one-line warning only when inferred values exist. Use `--details` only on request.
 
-## Workflow
+## Extraction order
 
-### 1. Inspect the best available source
+1. Prefer author data, vector PDF/SVG, or a high-resolution image over a screenshot.
+2. Crop each panel and calibrate the inner plot rectangle with at least two anchors per axis. Verify against an unused tick.
+3. Identify axis scale and direction independently: linear, log10, ln, or reversed.
+4. Classify the graphic as points, point-line, continuous curve, error bars, or heatmap.
+5. Extract, reconstruct expected-but-hidden samples, reproject results, and inspect the overlay.
 
-- Prefer, in order: author-supplied table/data; vector PDF/SVG; high-resolution raster; screenshot.
-- For a PDF, inspect whether paths, markers, text, or embedded images can be extracted before rasterizing. Render at 300–600 dpi when rasterization is needed.
-- Split multi-panel figures and retain the figure/panel identifier. Do not include captions, legends, or neighboring panels in the plot rectangle.
-- Correct rotation or perspective before calibration. Upscaling or sharpening may help detection, but map all coordinates back to the original image coordinate system.
+See [references/configuration.md](references/configuration.md) for the helper configuration and [references/extraction-methods.md](references/extraction-methods.md) for method-specific checks.
 
-### 2. Classify the visual encoding
+## Similar colors and nearby series
 
-Choose the relevant route in [references/extraction-methods.md](references/extraction-methods.md): markers/scatter, continuous or dashed curves, point-line series, markers with error bars, or heatmap/pseudocolor/filled contour/cloud map.
+Never threshold every series independently when colors are close; that assigns the same pixel to multiple series.
 
-Treat inset plots, broken axes, dual axes, faceting, and discontinuous colorbars as separate calibrated regions.
+- Classify strong pixels by the nearest Lab target with an adaptive second-best color margin.
+- Keep low-margin pixels as ambiguous candidates, not direct measurements.
+- Resolve candidates using local path direction, previous slope, marker shape, dash style, and the series on both sides.
+- Sample real series colors from clean plot pixels with `sample_pixels` when legend colors differ from antialiased plot colors.
+- At crossings, preserve incoming direction and identity on both sides; do not swap labels because one pixel is marginally closer in color.
+- If two series are pixel-identical and no shape or continuity evidence distinguishes them, use shared-grid reconstruction or manual review instead of arbitrary color assignment.
 
-### 3. Calibrate before extracting
+## Covered and overlapping data
 
-- Identify the inner plot rectangle at the data-coordinate spines, not the outside of tick labels.
-- Use at least two well-separated anchors per axis; use three or more to detect crop, skew, or transcription errors.
-- Determine independently whether each axis is linear, log10, natural-log, reversed, categorical, datetime, or piecewise/broken.
-- For oblique/perspective images, rectify the four plot corners with a homography before axis mapping.
-- Validate calibration by reprojecting at least one unused tick. A mismatch larger than 1 original-image pixel requires recalibration.
+Do not silently drop a sample merely because its marker is hidden by another series.
 
-Use `scripts/digitize.py manual` for deterministic pixel-to-value conversion. See [references/configuration.md](references/configuration.md) for the calibration JSON.
+For point and point-line plots:
 
-### 4. Extract series separately
+1. Build the expected x-grid from explicit `sampling.expected_x` when known; otherwise cluster x positions across all visible series.
+2. Check every series at every expected x position.
+3. Snap clipped boundary markers to the expected grid and remove duplicate line fragments.
+4. For a missing point, estimate y from bracketing points; at a boundary use conservative one-sided extrapolation.
+5. If another series occupies the predicted location, export the hidden point with `inferred=true` and expanded uncertainty.
+6. Detect a shared `(0, 0)` origin automatically when both axes start at zero and the visible top marker lies at the lower-left boundary. Prefer explicit `shared_origin: true` when the plot design is known.
 
-- Separate series using color in Lab/HSV space, marker shape, dash pattern, local direction, legend mapping, and continuity.
-- Remove axes, gridlines, text, annotations, and legend samples from masks. Never treat a legend marker as a data point.
-- Work in original pixels for measurement. Enhanced, denoised, or super-resolved images are guides only.
-- Use `scripts/digitize.py points`, `curve`, `errorbars`, or `heatmap` when color and layout permit deterministic extraction. The script writes both CSV and an overlay.
-- When automatic extraction fails, record pixel centers/endpoints manually in a CSV and run the `manual` mode. Manual review is expected for scientific figures.
+Use `shared_x`, `expected_x`, and `shared_origin` for reliable reconstruction. A reconstructed point is a digitized estimate, not author-supplied raw data.
 
-### 5. Handle blur, overlap, and occlusion
+## Accuracy controls
 
-Use multi-evidence reconstruction, not unconstrained guessing:
+- Measure in original-image pixels. Upscaling and denoising are detection aids only.
+- Estimate marker centers from the full shape; correct clipped markers with the shared grid.
+- Use the curve centerline and at least half the stroke width as pixel uncertainty.
+- Bridge only short gaps bounded by visible data. Do not invent hidden extrema or oscillations.
+- For error bars, export visible endpoints; do not call them SD/SEM/CI unless the caption says so.
+- For heatmaps, calibrate the colorbar independently and reject colors too far from its palette.
+- Reproject all results to the image. Manually check every inferred point and all close-series crossings.
 
-- estimate marker centers from symmetry, visible arcs, or fitted marker templates;
-- deblend touching markers using expected marker size and local peak structure;
-- bridge a missing curve only between two secure boundaries and only over a short gap relative to the local sampling interval;
-- use repeated x positions, monotonicity, smoothness, dash periodicity, and the same series in adjacent panels as constraints only when the figure itself supports them;
-- preserve multiple candidates when two reconstructions remain plausible;
-- never infer hidden oscillations, extrema, error-bar caps, or heatmap values from prose alone.
+Confidence guide: `0.90–1.00` direct and clear; `0.70–0.89` mild blur/deblending; `0.40–0.69` constrained reconstruction; below `0.40` unresolved and excluded from the primary CSV.
 
-Set `inferred=true`, lower `confidence`, state the constraint in `notes`, and include extraction uncertainty. If confidence is below 0.4, omit the value from the primary CSV or place it in a separate candidate CSV.
+## Helper modes
 
-### 6. Validate quantitatively
+Use `scripts/digitize.py` with `points`, `curve`, `errorbars`, `heatmap`, or `manual`. Automatic modes produce compact CSV by default. Run `scripts/self_test.py` after modifying the skill.
 
-- Reproject every CSV value onto the image and inspect the overlay at high zoom.
-- Check at least 10% of values manually, with a minimum of five points per series when available.
-- Verify series counts, ordering, extrema, crossings, dashed gaps, error-bar direction, colorbar direction, and log-axis behavior.
-- Compare independently extracted overlapping/blurred points when stakes are high. If disagreement exceeds the uncertainty estimate, widen uncertainty or keep candidates.
-- Round only at export. Keep at least one more significant digit than the image resolution supports internally.
-
-Confidence guide: `0.90–1.00` directly visible and well calibrated; `0.70–0.89` recovered with mild blur/deblending; `0.40–0.69` constrained inference; below `0.40` unresolved.
-
-## Error bars
-
-Export the central value and visible lower/upper endpoints. Do not label bars as SD, SEM, CI, or a percentile unless the caption explicitly identifies them. If a cap is occluded, infer it only when the stem and the opposite cap provide a defensible constraint; otherwise leave that endpoint blank.
-
-## Heatmaps and cloud maps
-
-Calibrate the colorbar separately from the spatial axes. Mask text, arrows, contours, boundaries, missing-value colors, saturation, and over/under-range colors. For rasterized smooth fields, export a grid no finer than the effective image resolution. For filled contours, values inside a band are intervals unless the original continuous color field is visible. Record `z_low` and `z_high` for interval-valued bands.
-
-## Stop conditions
-
-Stop and explain the limitation rather than manufacturing numbers when axis limits are absent, the plot region cannot be calibrated, a required colorbar is missing, or multiple series are pixel-identical over an unresolved region. Ask for the original PDF or higher-resolution figure when it would materially improve recovery.
+Stop rather than fabricate values when axes cannot be calibrated, a required colorbar is absent, or no visual/structural constraint supports a hidden value.
