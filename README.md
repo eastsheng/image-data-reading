@@ -19,13 +19,13 @@
 将仓库克隆到 Codex 个人技能目录：
 
 ```bash
-git clone <repository-url> ~/.codex/skills/image-data-reading
+git clone https://github.com/eastsheng/image-data-reading.git ~/.codex/skills/image-data-reading
 ```
 
 Windows PowerShell：
 
 ```powershell
-git clone <repository-url> "$env:USERPROFILE\.codex\skills\image-data-reading"
+git clone https://github.com/eastsheng/image-data-reading.git "$env:USERPROFILE\.codex\skills\image-data-reading"
 ```
 
 辅助脚本依赖：
