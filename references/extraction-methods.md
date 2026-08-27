@@ -1,0 +1,44 @@
+# Extraction methods
+
+## Scatter and isolated markers
+
+1. Mask the plot interior and remove known grid/axis colors.
+2. Segment each series in Lab or HSV space. Combine color with marker shape when colors are close.
+3. Remove thin line segments using an opening kernel smaller than the marker body.
+4. Estimate centers from connected components, ellipse/circle fits, or template correlation.
+5. For touching markers, estimate the component's marker count from area and local distance-transform peaks. Keep alternative centers if the split is unstable.
+
+The centroid of a clipped marker is biased. Prefer a circle/ellipse fit to the visible perimeter or symmetry completion and mark it inferred.
+
+## Curves and dashed lines
+
+Track a curve as a path rather than independent pixels. A useful cost combines color distance, local ridge strength, slope change, and curvature. Dashed segments should be connected using dash period and local tangent, not a global smooth curve. At crossings, preserve identity using color, incoming direction, dash/marker style, and continuity on both sides.
+
+If a thick curve spans several pixels, use its centerline and set pixel uncertainty to at least half the stroke width. For a vertical or multi-valued curve, parameterize by path length or swap axes rather than forcing one y per x.
+
+## Point-line plots
+
+Extract markers first because they represent sampled values; use the connecting line only to assign order and recover heavily obscured centers. A line midpoint is not an additional data point. If no markers are visible, treat it as a continuous curve.
+
+## Error bars
+
+Locate the central marker, then search locally for a collinear stem and perpendicular caps. Separate stems from connecting lines using orientation and their relationship to the marker center. Export cap coordinates as endpoints. When bars overlap, use symmetry and repeated cap width as soft constraints, never as proof.
+
+## Heatmaps, pseudocolor, and cloud maps
+
+Sample the colorbar along its clean center stripe and preserve its nonlinear or discrete mapping. Match in Lab space. Use cell medians to resist text and contour pixels. Detect out-of-palette colors by their distance to the colorbar and leave those cells blank or lower confidence.
+
+For discrete colorbars, each color represents a bin; export `z_low,z_high`. For continuous bars, estimate `z` by interpolation along the colorbar. Colors at clipped endpoints only establish `z <= min` or `z >= max` when over/under-range behavior is shown.
+
+## Blur and compression
+
+Use several views: original, gently denoised, contrast-enhanced, and 2–4x resampled. Detect on enhanced views but calculate coordinates in the original reference frame. Compare estimates across views; their spread is evidence for extraction uncertainty. JPEG ringing and antialiasing create colors that should not be interpreted as extra series or levels.
+
+## Independent checks
+
+- axis tick reprojection;
+- expected marker count and x ordering;
+- reverse mapping CSV values to pixels;
+- agreement between marker-based and line-based estimates at marker positions;
+- agreement across color spaces or enhancement variants;
+- consistency with caption-specified sample counts without using the caption to invent missing values.
