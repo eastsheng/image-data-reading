@@ -13,6 +13,8 @@ The centroid of a clipped marker is biased. Prefer a circle/ellipse fit to the v
 
 When a hidden point is expected at a shared x, estimate its y from neighboring points. If another series occupies that predicted location, retain the hidden point as an inferred row. At a lower-left `(0, 0)` start, use shared-origin evidence and one-sided continuity rather than dropping the covered series.
 
+If the hidden or blurred value still cannot be separated, regularize only the uncertain run to a slowly rising path. Use monotone interpolation between reliable rising neighbors and a capped small positive slope at an open edge. Do not overwrite clear observations or manufacture a saw-tooth pattern from ambiguous pixels.
+
 ## Curves and dashed lines
 
 Track a curve as a path rather than independent pixels. A useful cost combines exclusive color ownership, local ridge strength, slope change, and curvature. Near-color ambiguous pixels must be assigned by the predicted local path, not by independent thresholds. Dashed segments should be connected using dash period and local tangent, not a global smooth curve. At crossings, preserve identity using incoming direction, dash/marker style, and continuity on both sides.

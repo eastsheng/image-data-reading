@@ -74,6 +74,22 @@ def main() -> None:
         detailed = pd.read_csv(detailed_csv)
         assert set(digitize.OUTPUT_COLUMNS).issubset(detailed.columns)
 
+        # Ambiguous/covered samples must not inherit saw-tooth noise. Direct,
+        # high-confidence anchors remain unchanged.
+        fallback_samples = [
+            {"pixel_x": 30.0, "pixel_y": 180.0, "confidence": 0.95, "inferred": False, "method": "ridge-track", "uy": 1.0},
+            {"pixel_x": 80.0, "pixel_y": 120.0, "confidence": 0.50, "inferred": True, "method": "gap-interpolation", "uy": 2.0},
+            {"pixel_x": 130.0, "pixel_y": 165.0, "confidence": 0.45, "inferred": False, "method": "continuity-color-resolution", "uy": 2.0},
+            {"pixel_x": 180.0, "pixel_y": 90.0, "confidence": 0.55, "inferred": True, "method": "occlusion-reconstruction", "uy": 2.0},
+            {"pixel_x": 230.0, "pixel_y": 55.0, "confidence": 0.96, "inferred": False, "method": "ridge-track", "uy": 1.0},
+        ]
+        anchor_pixels = (fallback_samples[0]["pixel_y"], fallback_samples[-1]["pixel_y"])
+        digitize.regularize_slow_increase(fallback_samples, chart_config, (30, 20, 290, 195))
+        fallback_y = [digitize.pixel_to_xy(item["pixel_x"], item["pixel_y"], (30, 20, 290, 195), chart_config)[1] for item in fallback_samples]
+        assert np.all(np.diff(fallback_y) >= -1e-9), f"slow-rise fallback oscillated: {fallback_y}"
+        assert fallback_samples[0]["pixel_y"] == anchor_pixels[0] and fallback_samples[-1]["pixel_y"] == anchor_pixels[1]
+        assert all(item["method"] == "slow-rise-reconstruction" for item in fallback_samples[1:-1])
+
         # Regression: two close colors, close curves, and a fully covered point
         # at the shared (0, 0) origin. Both series must retain five samples.
         overlap = np.full((220, 320, 3), 255, dtype=np.uint8)

@@ -105,6 +105,11 @@ def x_value_to_pixel(value: float, bbox: tuple[int, int, int, int], config: dict
     return left + axis_fraction(float(value), config["x_axis"]) * (right - left)
 
 
+def y_value_to_pixel(value: float, bbox: tuple[int, int, int, int], config: dict[str, Any]) -> float:
+    _, top, _, bottom = bbox
+    return bottom - axis_fraction(float(value), config["y_axis"]) * (bottom - top)
+
+
 def pixel_to_xy(px: float, py: float, bbox: tuple[int, int, int, int], config: dict[str, Any]) -> tuple[float, float]:
     left, top, right, bottom = bbox
     x_fraction = (float(px) - left) / (right - left)
@@ -638,6 +643,93 @@ def recover_occluded_points(
         points.sort(key=lambda point: (point["pixel_x"], point["pixel_y"]))
 
 
+def regularize_slow_increase(
+    samples: list[dict[str, Any]],
+    config: dict[str, Any],
+    bbox: tuple[int, int, int, int],
+) -> None:
+    """Replace only uncertain oscillations with a conservative rising trend."""
+    settings = config.get("reconstruction", {})
+    if str(settings.get("fallback_trend", "slow_increase")).lower() in {"off", "none", "disabled"}:
+        return
+    if len(samples) < 2:
+        return
+    samples.sort(key=lambda sample: float(sample["pixel_x"]))
+    threshold = float(settings.get("uncertain_confidence", 0.72))
+    ambiguous_methods = {
+        "continuity-color-resolution", "gap-interpolation", "occlusion-reconstruction",
+        "grid-snapped-marker", "shared-origin-reconstruction",
+    }
+    uncertain_flags = []
+    for sample in samples:
+        method = str(sample.get("method", ""))
+        structurally_fixed = method == "shared-origin-reconstruction"
+        uncertain_flags.append(
+            not structurally_fixed and (
+                bool(sample.get("inferred", False))
+                or float(sample.get("confidence", 1.0)) < threshold
+                or method in ambiguous_methods
+            )
+        )
+    uncertain = np.array(uncertain_flags, dtype=bool)
+    if not bool(np.any(uncertain)):
+        return
+    xs = np.array([pixel_to_xy(sample["pixel_x"], sample["pixel_y"], bbox, config)[0] for sample in samples], dtype=float)
+    ys = np.array([pixel_to_xy(sample["pixel_x"], sample["pixel_y"], bbox, config)[1] for sample in samples], dtype=float)
+    trusted = np.flatnonzero(~uncertain)
+    y_axis = config["y_axis"]
+    y_span = abs(float(y_axis["max"]) - float(y_axis["min"]))
+    x_span = max(float(np.ptp(xs)), 1e-12)
+    default_total_rise = float(settings.get("default_total_rise_fraction", 0.08)) * y_span
+    slopes = []
+    for left_index, right_index in zip(trusted[:-1], trusted[1:]):
+        dx = xs[right_index] - xs[left_index]
+        dy = ys[right_index] - ys[left_index]
+        if dx > 0 and dy > 0:
+            slopes.append(dy / dx)
+    fallback_slope = float(np.median(slopes)) if slopes else default_total_rise / x_span
+    max_slope = float(settings.get("max_fallback_slope_multiplier", 1.5)) * max(fallback_slope, default_total_rise / x_span)
+
+    for index in np.flatnonzero(uncertain):
+        left_candidates = trusted[trusted < index]
+        right_candidates = trusted[trusted > index]
+        left_index = int(left_candidates[-1]) if len(left_candidates) else None
+        right_index = int(right_candidates[0]) if len(right_candidates) else None
+        if left_index is not None and right_index is not None:
+            if ys[right_index] >= ys[left_index]:
+                fraction = (xs[index] - xs[left_index]) / max(xs[right_index] - xs[left_index], 1e-12)
+                estimate = ys[left_index] + fraction * (ys[right_index] - ys[left_index])
+            else:
+                # Preserve a visible falling endpoint without inventing a hidden
+                # oscillation: hold the uncertain interior near the left anchor.
+                estimate = ys[left_index]
+        elif left_index is not None:
+            estimate = ys[left_index] + min(fallback_slope, max_slope) * (xs[index] - xs[left_index])
+        elif right_index is not None:
+            estimate = ys[right_index] - min(fallback_slope, max_slope) * (xs[right_index] - xs[index])
+        else:
+            estimate = ys[0] + min(fallback_slope, max_slope) * (xs[index] - xs[0])
+        ys[index] = float(np.clip(estimate, min(float(y_axis["min"]), float(y_axis["max"])), max(float(y_axis["min"]), float(y_axis["max"]))))
+
+    # Within consecutive uncertain regions, prevent residual downward or sharp
+    # upward steps. Trusted measurements remain untouched.
+    for index in range(1, len(samples)):
+        if not uncertain[index]:
+            continue
+        dx = max(xs[index] - xs[index - 1], 0.0)
+        lower = ys[index - 1]
+        upper = lower + max_slope * dx
+        ys[index] = float(np.clip(ys[index], lower, upper))
+    for index, sample in enumerate(samples):
+        if not uncertain[index]:
+            continue
+        sample["pixel_y"] = float(np.clip(y_value_to_pixel(ys[index], bbox, config), bbox[1], bbox[3]))
+        sample["inferred"] = True
+        sample["confidence"] = min(float(sample.get("confidence", threshold)), threshold)
+        sample["method"] = "slow-rise-reconstruction"
+        sample["notes"] = "ambiguous or hidden value regularized to a conservative slowly rising trend"
+
+
 def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
     config = load_json(args.config)
     image = read_image(args.image)
@@ -656,6 +748,7 @@ def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
     recover_occluded_points(points_by_series, classifications, config, bbox, detection)
     for series_index, series in enumerate(config["series"]):
         points = points_by_series[series_index]
+        regularize_slow_increase(points, config, bbox)
         # Point cleanup removes thin stems. Error bars use the exclusive raw
         # mask so a similar-color neighboring series cannot donate a stem.
         mask = classifications[series_index]["mask"]
@@ -815,6 +908,7 @@ def run_curve(args: argparse.Namespace) -> None:
                     py = sample["pixel_y"] + fraction * (following["pixel_y"] - sample["pixel_y"])
                     expanded.append({"pixel_x": float(px), "pixel_y": float(py), "uy": max(sample["uy"], following["uy"], 1.5), "confidence": min(sample["confidence"], following["confidence"]) * 0.72, "inferred": True, "method": "gap-interpolation", "notes": "short masked gap interpolated between visible curve segments"})
         expanded.sort(key=lambda sample: sample["pixel_x"])
+        regularize_slow_increase(expanded, config, bbox)
         for index, sample in enumerate(expanded, 1):
             record = base_record(config, args.image)
             record.update({

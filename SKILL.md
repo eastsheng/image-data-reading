@@ -7,6 +7,18 @@ description: Extract quantitative values from academic figures—including scatt
 
 Return the data and only the information needed to judge it. Do not turn the result into a long report.
 
+## Local single-pass execution
+
+For images, PDFs, and configuration files already supplied locally, use only local file/image tools and `scripts/digitize.py`.
+
+- Do not invoke web search, browsers, MCP servers, connectors, plugins, cloud tasks, or external APIs.
+- Inspect the source once, choose the appropriate extraction mode once, and perform extraction plus QA in one local workflow.
+- Do not run all five modes speculatively. Run only the mode required by the figure; process multiple compatible panels in the same local session where practical.
+- Reuse the loaded image and intermediate masks. Do not reopen or reconnect to the same source for each series.
+- Retry at most once, and only after a concrete failure or failed QA check. Change a relevant parameter on retry; never repeat an identical call.
+- If the second attempt still fails, return the best local result with a concise limitation instead of reconnecting repeatedly.
+- Access the network only when the user explicitly supplies a remote source that must be downloaded or explicitly requests an online lookup. Download it once, then continue locally.
+
 ## Default deliverable
 
 Save one value-only CSV per figure or panel.
@@ -59,6 +71,8 @@ For point and point-line plots:
 5. If another series occupies the predicted location, reconstruct the hidden point and place its value in that series column. Retain its inference status internally for QA rather than adding metadata columns to the primary CSV.
 6. Detect a shared `(0, 0)` origin automatically when both axes start at zero and the visible top marker lies at the lower-left boundary. Prefer explicit `shared_origin: true` when the plot design is known.
 
+When blur, complete cover, or near-identical colors leave a value unresolved, apply the `slow_increase` fallback only to that uncertain interval. Interpolate monotonically between trustworthy rising anchors; at an open boundary, extrapolate with a capped small positive slope. Never create alternating rises and falls merely to follow ambiguous pixels. Preserve clear, high-confidence measurements—including clearly visible decreases—unchanged.
+
 Use `shared_x`, `expected_x`, and `shared_origin` for reliable reconstruction. A reconstructed point is a digitized estimate, not author-supplied raw data; mention this briefly outside the CSV when it occurs.
 
 ## Accuracy controls
@@ -66,7 +80,7 @@ Use `shared_x`, `expected_x`, and `shared_origin` for reliable reconstruction. A
 - Measure in original-image pixels. Upscaling and denoising are detection aids only.
 - Estimate marker centers from the full shape; correct clipped markers with the shared grid.
 - Use the curve centerline and at least half the stroke width as pixel uncertainty.
-- Bridge only short gaps bounded by visible data. Do not invent hidden extrema or oscillations.
+- Bridge only short gaps bounded by visible data. For unrecognizable intervals, prefer a conservative slowly rising reconstruction and do not invent hidden extrema or oscillations.
 - For error bars, export visible endpoints; do not call them SD/SEM/CI unless the caption says so.
 - For heatmaps, calibrate the colorbar independently and reject colors too far from its palette.
 - Reproject all results to the image. Manually check every inferred point and all close-series crossings.

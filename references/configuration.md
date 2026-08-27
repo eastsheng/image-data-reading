@@ -20,6 +20,12 @@ The helper uses JSON so calibration and detection decisions remain auditable.
     "shared_x": true,
     "shared_origin": true
   },
+  "reconstruction": {
+    "fallback_trend": "slow_increase",
+    "uncertain_confidence": 0.72,
+    "default_total_rise_fraction": 0.08,
+    "max_fallback_slope_multiplier": 1.5
+  },
   "detection": {
     "blur_px": 1.0,
     "color_margin": 6,
@@ -74,6 +80,14 @@ Choose sample pixels away from crossings, markers of other series, gridlines, an
 - `one_point_per_x`: snap clipped centroids to the grid and suppress line-fragment duplicates; default `true`.
 
 Recovered rows are marked `inferred=true`, carry lower confidence, and include larger extraction uncertainty.
+
+## Slowly rising fallback
+
+`fallback_trend` defaults to `slow_increase`. It affects only inferred, ambiguous, or low-confidence samples. Those samples are replaced by monotone interpolation between trustworthy rising anchors or capped positive-slope extrapolation at an uncovered boundary. High-confidence visible values are never changed, so a clearly observed decrease remains a decrease. Set `fallback_trend` to `off` only when the expected physical trend is not slowly increasing.
+
+- `uncertain_confidence`: samples below this confidence are eligible; default `0.72`.
+- `default_total_rise_fraction`: fallback rise across the full x-range as a fraction of the y-range when no reliable positive slope exists; default `0.08`.
+- `max_fallback_slope_multiplier`: caps boundary and sequential fallback rise; default `1.5`.
 
 ## Manual observations
 
