@@ -26,6 +26,14 @@ The helper uses JSON so calibration and detection decisions remain auditable.
     "default_total_rise_fraction": 0.08,
     "max_fallback_slope_multiplier": 1.5
   },
+  "smoothing": {
+    "strength": "balanced",
+    "points_lambda": 12,
+    "curve_lambda": 1200,
+    "flat_threshold_px": 2.5,
+    "flat_slope_lambda": 35,
+    "max_shift_px": 5
+  },
   "detection": {
     "blur_px": 1.0,
     "color_margin": 6,
@@ -88,6 +96,18 @@ Recovered rows are marked `inferred=true`, carry lower confidence, and include l
 - `uncertain_confidence`: samples below this confidence are eligible; default `0.72`.
 - `default_total_rise_fraction`: fallback rise across the full x-range as a fraction of the y-range when no reliable positive slope exists; default `0.08`.
 - `max_fallback_slope_multiplier`: caps boundary and sequential fallback rise; default `1.5`.
+
+## Adaptive smoothing
+
+Smoothing defaults to `balanced` and is applied to both point centers and curve tracks. It minimizes deviation from the detected pixels together with slope and curvature penalties. High-confidence visible samples receive more weight; inferred and ambiguous samples follow the shared trend more readily. Nearly constant series are detected automatically and receive a stronger slope penalty.
+
+- `strength`: `off`, `light`, `balanced`, or `strong`.
+- `points_lambda`: curvature penalty for discrete points; default `12`.
+- `curve_lambda`: curvature penalty for dense curve samples; default `1200`.
+- `flat_threshold_px`: maximum fitted end-to-end pixel trend used when identifying a nearly constant series; default `2.5`.
+- `flat_slope_lambda`: extra slope penalty for a nearly constant series; default `35`.
+- `inferred_weight`: relative evidence weight of inferred samples; default `0.35`.
+- `max_shift_px`: maximum smoothing displacement; defaults to `5` for points and `8` for curves. Clear observations use a tighter confidence-scaled limit.
 
 ## Manual observations
 

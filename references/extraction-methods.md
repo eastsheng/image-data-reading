@@ -21,9 +21,13 @@ Track a curve as a path rather than independent pixels. A useful cost combines e
 
 If a thick curve spans several pixels, use its centerline and set pixel uncertainty to at least half the stroke width. For a vertical or multi-valued curve, parameterize by path length or swap axes rather than forcing one y per x.
 
+After tracking, use a confidence-weighted smooth fit rather than exporting every pixel-scale displacement. Penalize curvature for ordinary trends and both slope and curvature for nearly constant curves. Limit displacement from clear observations and require several neighboring samples before accepting a real local feature.
+
 ## Point-line plots
 
 Extract markers first because they represent sampled values; use the connecting line only to assign order and recover heavily obscured centers. A line midpoint is not an additional data point. If no markers are visible, treat it as a continuous curve.
+
+Smooth marker centers jointly after ordering them. Give complete, well-separated markers high weight and clipped, blurred, merged, or reconstructed markers lower weight. A single alternating high/low marker pattern without repeated visual support is usually localization noise, not a real oscillation.
 
 ## Error bars
 

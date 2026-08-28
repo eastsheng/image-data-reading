@@ -730,6 +730,73 @@ def regularize_slow_increase(
         sample["notes"] = "ambiguous or hidden value regularized to a conservative slowly rising trend"
 
 
+def smooth_series_samples(
+    samples: list[dict[str, Any]],
+    config: dict[str, Any],
+    bbox: tuple[int, int, int, int],
+    mode: str,
+) -> None:
+    """Confidence-weighted Whittaker smoothing in plot-pixel space."""
+    settings = config.get("smoothing", {})
+    strength = str(settings.get("strength", "balanced")).lower()
+    if strength in {"off", "none", "disabled"} or len(samples) < 3:
+        return
+    samples.sort(key=lambda sample: float(sample["pixel_x"]))
+    observed = np.array([float(sample["pixel_y"]) for sample in samples], dtype=float)
+    n = len(observed)
+    confidence = np.array([float(sample.get("confidence", 0.8)) for sample in samples], dtype=float)
+    inferred = np.array([bool(sample.get("inferred", False)) for sample in samples], dtype=bool)
+    fixed = np.array([str(sample.get("method", "")) == "shared-origin-reconstruction" for sample in samples], dtype=bool)
+    weights = np.clip(confidence, 0.15, 1.0) ** 2
+    weights[inferred] *= float(settings.get("inferred_weight", 0.35))
+    weights = np.clip(weights, 0.03, 1.0)
+    weights[fixed] = 1e8
+
+    first_difference = np.diff(observed)
+    second_difference = np.diff(observed, n=2)
+    noise = 1.4826 * float(np.median(np.abs(second_difference - np.median(second_difference)))) if len(second_difference) else 0.0
+    robust_range = float(np.percentile(observed, 90) - np.percentile(observed, 10))
+    x = np.array([float(sample["pixel_x"]) for sample in samples], dtype=float)
+    trend_span = abs(float(np.polyfit(x, observed, 1)[0])) * max(float(np.ptp(x)), 1.0)
+    flat_threshold = float(settings.get("flat_threshold_px", 2.5))
+    near_flat = trend_span <= max(flat_threshold, 1.5 * noise) and robust_range <= max(2.0 * flat_threshold, 6.0 * noise)
+
+    base = float(settings.get("curve_lambda", 1200.0) if mode == "curve" else settings.get("points_lambda", 12.0))
+    strength_scale = {"light": 0.3, "balanced": 1.0, "strong": 3.0}.get(strength, 1.0)
+    curvature_lambda = base * strength_scale
+    slope_lambda = float(settings.get("flat_slope_lambda", 35.0)) * strength_scale if near_flat else float(settings.get("slope_lambda", 0.25)) * strength_scale
+    d1 = np.diff(np.eye(n), axis=0)
+    d2 = np.diff(np.eye(n), n=2, axis=0)
+
+    fitted = observed.copy()
+    robust_weights = weights.copy()
+    for _ in range(2):
+        system = np.diag(robust_weights) + slope_lambda * (d1.T @ d1) + curvature_lambda * (d2.T @ d2)
+        fitted = np.linalg.solve(system, robust_weights * observed)
+        residual = observed - fitted
+        scale = 1.4826 * float(np.median(np.abs(residual - np.median(residual)))) + 1e-6
+        outlier_weight = 1.0 / (1.0 + (residual / (3.0 * scale)) ** 2)
+        robust_weights = np.clip(weights * outlier_weight, 0.02, 1.0)
+        robust_weights[fixed] = 1e8
+
+    max_shift = float(settings.get("max_shift_px", 8.0 if mode == "curve" else 5.0))
+    # Clear observations constrain the fit more tightly; uncertain observations
+    # may move farther to follow the shared trend.
+    allowed = max_shift * (1.15 - 0.65 * np.clip(confidence, 0.0, 1.0))
+    allowed[inferred] = max_shift
+    fitted = np.clip(fitted, observed - allowed, observed + allowed)
+    fitted[fixed] = observed[fixed]
+    for index, sample in enumerate(samples):
+        shift = abs(float(fitted[index] - observed[index]))
+        sample["pixel_y"] = float(np.clip(fitted[index], bbox[1], bbox[3]))
+        sample["pixel_uncertainty_y"] = max(float(sample.get("pixel_uncertainty_y", sample.get("uy", 0.5))), shift, 0.5)
+        if "uy" in sample:
+            sample["uy"] = sample["pixel_uncertainty_y"]
+        if shift >= 0.25:
+            previous_note = str(sample.get("notes", "")).strip()
+            sample["notes"] = "; ".join(filter(None, [previous_note, "confidence-weighted smooth fit"]))
+
+
 def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
     config = load_json(args.config)
     image = read_image(args.image)
@@ -749,6 +816,7 @@ def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
     for series_index, series in enumerate(config["series"]):
         points = points_by_series[series_index]
         regularize_slow_increase(points, config, bbox)
+        smooth_series_samples(points, config, bbox, "points")
         # Point cleanup removes thin stems. Error bars use the exclusive raw
         # mask so a similar-color neighboring series cannot donate a stem.
         mask = classifications[series_index]["mask"]
@@ -909,6 +977,7 @@ def run_curve(args: argparse.Namespace) -> None:
                     expanded.append({"pixel_x": float(px), "pixel_y": float(py), "uy": max(sample["uy"], following["uy"], 1.5), "confidence": min(sample["confidence"], following["confidence"]) * 0.72, "inferred": True, "method": "gap-interpolation", "notes": "short masked gap interpolated between visible curve segments"})
         expanded.sort(key=lambda sample: sample["pixel_x"])
         regularize_slow_increase(expanded, config, bbox)
+        smooth_series_samples(expanded, config, bbox, "curve")
         for index, sample in enumerate(expanded, 1):
             record = base_record(config, args.image)
             record.update({

@@ -90,6 +90,27 @@ def main() -> None:
         assert fallback_samples[0]["pixel_y"] == anchor_pixels[0] and fallback_samples[-1]["pixel_y"] == anchor_pixels[1]
         assert all(item["method"] == "slow-rise-reconstruction" for item in fallback_samples[1:-1])
 
+        # Nearly constant point/curve data should be smoother than raw raster
+        # localization while remaining close to the observations.
+        flat_samples = [
+            {"pixel_x": float(30 + 20 * index), "pixel_y": float(100 + offset), "confidence": 0.82, "inferred": False, "method": "ridge-track", "uy": 1.0}
+            for index, offset in enumerate([0, 4, -3, 5, -4, 3, -2, 4, -3, 1])
+        ]
+        raw_flat = np.array([item["pixel_y"] for item in flat_samples])
+        digitize.smooth_series_samples(flat_samples, chart_config, (30, 20, 290, 195), "curve")
+        fitted_flat = np.array([item["pixel_y"] for item in flat_samples])
+        assert np.std(fitted_flat) < 0.55 * np.std(raw_flat), "near-flat curve was not sufficiently smoothed"
+        assert np.max(np.abs(fitted_flat - raw_flat)) <= 8.01, "smooth fit moved too far from visible evidence"
+
+        rising_samples = [
+            {"pixel_x": float(30 + 30 * index), "pixel_y": float(180 - 12 * index + (-1) ** index * 2), "confidence": 0.9, "inferred": False, "method": "marker-center", "pixel_uncertainty_y": 1.0}
+            for index in range(8)
+        ]
+        before_span = rising_samples[0]["pixel_y"] - rising_samples[-1]["pixel_y"]
+        digitize.smooth_series_samples(rising_samples, chart_config, (30, 20, 290, 195), "points")
+        after_span = rising_samples[0]["pixel_y"] - rising_samples[-1]["pixel_y"]
+        assert after_span > 0.8 * before_span, "genuine sustained trend was flattened"
+
         # Regression: two close colors, close curves, and a fully covered point
         # at the shared (0, 0) origin. Both series must retain five samples.
         overlap = np.full((220, 320, 3), 255, dtype=np.uint8)

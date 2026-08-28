@@ -73,6 +73,8 @@ For point and point-line plots:
 
 When blur, complete cover, or near-identical colors leave a value unresolved, apply the `slow_increase` fallback only to that uncertain interval. Interpolate monotonically between trustworthy rising anchors; at an open boundary, extrapolate with a capped small positive slope. Never create alternating rises and falls merely to follow ambiguous pixels. Preserve clear, high-confidence measurements—including clearly visible decreases—unchanged.
 
+After point/curve recovery, fit every series with confidence-weighted adaptive smoothing. Keep the fitted path close to the observed pixels, weight clear marker centers more strongly than blurred or inferred values, and suppress isolated reversals. Detect nearly constant series from their robust slope and residual scale; smooth those more strongly so raster noise is not exported as physical variation. Apply this to both discrete points and continuous curves, while retaining genuine sustained changes supported by multiple neighboring observations.
+
 Use `shared_x`, `expected_x`, and `shared_origin` for reliable reconstruction. A reconstructed point is a digitized estimate, not author-supplied raw data; mention this briefly outside the CSV when it occurs.
 
 ## Accuracy controls
@@ -80,6 +82,7 @@ Use `shared_x`, `expected_x`, and `shared_origin` for reliable reconstruction. A
 - Measure in original-image pixels. Upscaling and denoising are detection aids only.
 - Estimate marker centers from the full shape; correct clipped markers with the shared grid.
 - Use the curve centerline and at least half the stroke width as pixel uncertainty.
+- Prefer the smoothest path that remains consistent with the visible evidence; do not reproduce pixel-scale jitter as data.
 - Bridge only short gaps bounded by visible data. For unrecognizable intervals, prefer a conservative slowly rising reconstruction and do not invent hidden extrema or oscillations.
 - For error bars, export visible endpoints; do not call them SD/SEM/CI unless the caption says so.
 - For heatmaps, calibrate the colorbar independently and reject colors too far from its palette.
