@@ -9,17 +9,17 @@
 5. For touching markers, estimate the component's marker count from area and local distance-transform peaks. Keep alternative centers if the split is unstable.
 6. Build a shared x-grid across series. At every expected x, explicitly check for a missing marker hidden by a foreground marker or line.
 
-The centroid of a clipped marker is biased. Prefer a circle/ellipse fit to the visible perimeter or symmetry completion and mark it inferred.
+For a large filled marker, use the interior distance-transform peak so a connecting line or asymmetric antialiasing does not pull the coordinate toward an edge. For a hollow marker, use the centroid or an ellipse/circle fit over the complete outline. The centroid of a clipped marker is biased; prefer a fit to the visible perimeter or symmetry completion and mark it inferred.
 
 When a hidden point is expected at a shared x, estimate its y from neighboring points. If another series occupies that predicted location, retain the hidden point as an inferred row. At a lower-left `(0, 0)` start, use shared-origin evidence and one-sided continuity rather than dropping the covered series.
 
-If the hidden or blurred value still cannot be separated, regularize only the uncertain run to a slowly rising path. Use monotone interpolation between reliable rising neighbors and a capped small positive slope at an open edge. Do not overwrite clear observations or manufacture a saw-tooth pattern from ambiguous pixels.
+If the hidden or blurred value still cannot be separated, estimate the geometric center of the visible marker/stroke band and blend it with the path center supported by reliable neighbors. Interpolate between anchors without assuming a rising direction; use a capped local slope at an open edge. Do not overwrite clear observations or manufacture a saw-tooth pattern from ambiguous edge pixels.
 
 ## Curves and dashed lines
 
 Track a curve as a path rather than independent pixels. A useful cost combines exclusive color ownership, local ridge strength, slope change, and curvature. Near-color ambiguous pixels must be assigned by the predicted local path, not by independent thresholds. Dashed segments should be connected using dash period and local tangent, not a global smooth curve. At crossings, preserve identity using incoming direction, dash/marker style, and continuity on both sides.
 
-If a thick curve spans several pixels, use its centerline and set pixel uncertainty to at least half the stroke width. For a vertical or multi-valued curve, parameterize by path length or swap axes rather than forcing one y per x.
+If a thick curve spans several pixels, calculate its centerline as the midpoint of the upper and lower stroke boundaries and set pixel uncertainty to at least half the stroke width. Do not use the darkest edge or a one-sided threshold boundary. For a vertical or multi-valued curve, parameterize by path length or swap axes rather than forcing one y per x.
 
 After tracking, use a confidence-weighted smooth fit rather than exporting every pixel-scale displacement. Penalize curvature for ordinary trends and both slope and curvature for nearly constant curves. Limit displacement from clear observations and require several neighboring samples before accepting a real local feature.
 
@@ -45,6 +45,7 @@ Use several views: original, gently denoised, contrast-enhanced, and 2–4x resa
 
 ## Independent checks
 
+- Generate the QA overlay only after the final CSV exists, by mapping those exact CSV values back to pixels. A pre-edit or pre-smoothing overlay is not valid final QA.
 - axis tick reprojection;
 - expected marker count and x ordering;
 - reverse mapping CSV values to pixels;

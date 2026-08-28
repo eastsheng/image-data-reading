@@ -49,6 +49,15 @@ def main() -> None:
         chart_config_path = root / "chart.json"
         write_json(chart_config_path, chart_config)
 
+        # Large markers and thick strokes must be digitized at their centers.
+        large_marker = np.zeros((90, 120), dtype=np.uint8)
+        cv2.circle(large_marker, (45, 42), 20, 1, -1)
+        cv2.line(large_marker, (45, 42), (105, 42), 1, 3)
+        marker_pixels = np.argwhere(large_marker > 0)
+        center_x, center_y = digitize.component_geometric_center(large_marker, marker_pixels, 40)
+        assert abs(center_x - 45) <= 1.0 and abs(center_y - 42) <= 1.0, (center_x, center_y)
+        assert digitize.stroke_center_y(np.arange(86, 105)) == 95.0
+
         points_csv = root / "points.csv"
         digitize.run_points(Namespace(config=str(chart_config_path), image=str(chart_path), output=str(points_csv), overlay=str(root / "points-overlay.png")))
         assert_csv(points_csv, 3, ["x", "red"])
@@ -74,8 +83,31 @@ def main() -> None:
         detailed = pd.read_csv(detailed_csv)
         assert set(digitize.OUTPUT_COLUMNS).issubset(detailed.columns)
 
-        # Ambiguous/covered samples must not inherit saw-tooth noise. Direct,
-        # high-confidence anchors remain unchanged.
+        # Manual curve pixels must be smoothed before CSV output, and the QA
+        # overlay must be rendered from those final values.
+        manual_curve = pd.DataFrame({
+            "series": ["red"] * 10,
+            "pixel_x": [40 + 22 * index for index in range(10)],
+            "pixel_y": [175, 164, 167, 151, 154, 137, 139, 122, 124, 108],
+        })
+        manual_curve_path = root / "manual-curve-input.csv"
+        manual_curve.to_csv(manual_curve_path, index=False)
+        manual_curve_csv = root / "manual-curve.csv"
+        manual_curve_overlay = root / "manual-curve-overlay.png"
+        blank_path = root / "blank.png"
+        cv2.imwrite(str(blank_path), np.full_like(chart, 255))
+        digitize.run_manual(Namespace(config=str(chart_config_path), input=str(manual_curve_path), output=str(manual_curve_csv), image=str(blank_path), overlay=str(manual_curve_overlay)))
+        final_manual = assert_csv(manual_curve_csv, 10, ["x", "red"])
+        assert np.all(np.diff(final_manual["red"].to_numpy()) >= -1e-9), "manual mode retained local reversals"
+        overlay_pixels = cv2.imread(str(manual_curve_overlay))
+        for _, row in final_manual.iterrows():
+            px = int(round(digitize.x_value_to_pixel(row["x"], (30, 20, 290, 195), chart_config)))
+            py = int(round(digitize.y_value_to_pixel(row["red"], (30, 20, 290, 195), chart_config)))
+            neighborhood = overlay_pixels[max(0, py - 4):py + 5, max(0, px - 4):px + 5]
+            assert np.any((neighborhood[:, :, 0] < 40) & (neighborhood[:, :, 2] < 40)), "QA overlay does not match final CSV"
+
+        # Ambiguous/covered samples follow the blurred/path center without an
+        # imposed rising direction. Direct anchors remain unchanged.
         fallback_samples = [
             {"pixel_x": 30.0, "pixel_y": 180.0, "confidence": 0.95, "inferred": False, "method": "ridge-track", "uy": 1.0},
             {"pixel_x": 80.0, "pixel_y": 120.0, "confidence": 0.50, "inferred": True, "method": "gap-interpolation", "uy": 2.0},
@@ -84,11 +116,21 @@ def main() -> None:
             {"pixel_x": 230.0, "pixel_y": 55.0, "confidence": 0.96, "inferred": False, "method": "ridge-track", "uy": 1.0},
         ]
         anchor_pixels = (fallback_samples[0]["pixel_y"], fallback_samples[-1]["pixel_y"])
-        digitize.regularize_slow_increase(fallback_samples, chart_config, (30, 20, 290, 195))
+        digitize.regularize_ambiguous_centers(fallback_samples, chart_config, (30, 20, 290, 195))
         fallback_y = [digitize.pixel_to_xy(item["pixel_x"], item["pixel_y"], (30, 20, 290, 195), chart_config)[1] for item in fallback_samples]
-        assert np.all(np.diff(fallback_y) >= -1e-9), f"slow-rise fallback oscillated: {fallback_y}"
+        assert np.all(np.diff(fallback_y) >= -1e-9), f"centerline fallback oscillated between rising anchors: {fallback_y}"
         assert fallback_samples[0]["pixel_y"] == anchor_pixels[0] and fallback_samples[-1]["pixel_y"] == anchor_pixels[1]
-        assert all(item["method"] == "slow-rise-reconstruction" for item in fallback_samples[1:-1])
+        assert all(item["method"] == "centerline-reconstruction" for item in fallback_samples[1:-1])
+
+        falling_samples = [
+            {"pixel_x": 30.0, "pixel_y": 45.0, "confidence": 0.95, "inferred": False, "method": "direct-marker", "pixel_uncertainty_y": 1.0},
+            {"pixel_x": 90.0, "pixel_y": 150.0, "confidence": 0.45, "inferred": True, "method": "occlusion-reconstruction", "pixel_uncertainty_y": 2.0},
+            {"pixel_x": 150.0, "pixel_y": 80.0, "confidence": 0.50, "inferred": True, "method": "continuity-color-resolution", "pixel_uncertainty_y": 2.0},
+            {"pixel_x": 210.0, "pixel_y": 175.0, "confidence": 0.96, "inferred": False, "method": "direct-marker", "pixel_uncertainty_y": 1.0},
+        ]
+        digitize.regularize_ambiguous_centers(falling_samples, chart_config, (30, 20, 290, 195))
+        falling_y = [digitize.pixel_to_xy(item["pixel_x"], item["pixel_y"], (30, 20, 290, 195), chart_config)[1] for item in falling_samples]
+        assert np.all(np.diff(falling_y) <= 1e-9), f"center fallback incorrectly imposed a rising trend: {falling_y}"
 
         # Nearly constant point/curve data should be smoother than raw raster
         # localization while remaining close to the observations.
@@ -156,7 +198,7 @@ def main() -> None:
         auto_csv = root / "near-color-auto.csv"
         digitize.run_points(Namespace(config=str(auto_config_path), image=str(overlap_path), output=str(auto_csv), overlay=str(root / "near-color-auto-overlay.png")))
         auto_frame = assert_csv(auto_csv, 5, ["x", "A", "B"])
-        assert len(auto_frame) == 5
+        assert len(auto_frame) == 5, auto_frame.to_string(index=False)
         auto_origin = auto_frame[np.isclose(auto_frame["x"], 0.0, atol=0.08)]
         assert len(auto_origin) == 1 and auto_origin[["A", "B"]].notna().all(axis=None), "automatic shared-origin recovery failed"
 

@@ -21,13 +21,17 @@ The helper uses JSON so calibration and detection decisions remain auditable.
     "shared_origin": true
   },
   "reconstruction": {
-    "fallback_trend": "slow_increase",
+    "fallback": "centerline",
     "uncertain_confidence": 0.72,
-    "default_total_rise_fraction": 0.08,
-    "max_fallback_slope_multiplier": 1.5
+    "observed_center_weight": 0.25,
+    "max_extrapolation_fraction": 0.15
   },
   "smoothing": {
     "strength": "balanced",
+    "manual_kind": "auto",
+    "manual_default_confidence": 0.78,
+    "monotonic": "auto",
+    "monotonic_correlation": 0.82,
     "points_lambda": 12,
     "curve_lambda": 1200,
     "flat_threshold_px": 2.5,
@@ -37,6 +41,7 @@ The helper uses JSON so calibration and detection decisions remain auditable.
   "detection": {
     "blur_px": 1.0,
     "color_margin": 6,
+    "center_large_marks": true,
     "min_area_px": 8,
     "curve_step_px": 4,
     "max_gap_px": 12
@@ -47,6 +52,8 @@ The helper uses JSON so calibration and detection decisions remain auditable.
 `plot_bbox` is `[left, top, right, bottom]` at the inner data rectangle in original-image pixels. Supported axis scales are `linear`, `log10`, and `ln`. Add `"reversed": true` when an axis runs in reverse.
 
 Colors are RGB hex values sampled from the series. `tolerance` is approximate Euclidean distance in OpenCV Lab space. Start around 20–35 for clean images and increase cautiously for compression or antialiasing. A large tolerance can absorb axes, labels, or neighboring series.
+
+`center_large_marks` defaults to `true`. Filled large markers use the peak of their interior distance map, while hollow markers use their complete-shape centroid. Thick curve columns use the midpoint of their visible upper and lower boundaries. These centers are calculated before smoothing and axis conversion.
 
 ## Near-color series
 
@@ -89,13 +96,13 @@ Choose sample pixels away from crossings, markers of other series, gridlines, an
 
 Recovered rows are marked `inferred=true`, carry lower confidence, and include larger extraction uncertainty.
 
-## Slowly rising fallback
+## Blurred-center fallback
 
-`fallback_trend` defaults to `slow_increase`. It affects only inferred, ambiguous, or low-confidence samples. Those samples are replaced by monotone interpolation between trustworthy rising anchors or capped positive-slope extrapolation at an uncovered boundary. High-confidence visible values are never changed, so a clearly observed decrease remains a decrease. Set `fallback_trend` to `off` only when the expected physical trend is not slowly increasing.
+`fallback` defaults to `centerline`. It affects inferred, ambiguous, or low-confidence samples. The visible center of a blurred marker or thick stroke is blended with the center path interpolated from trustworthy neighbors. The fallback does not assume that data rise: falling and flat paths are treated the same way, while later adaptive smoothing removes unsupported pixel-scale oscillations.
 
 - `uncertain_confidence`: samples below this confidence are eligible; default `0.72`.
-- `default_total_rise_fraction`: fallback rise across the full x-range as a fraction of the y-range when no reliable positive slope exists; default `0.08`.
-- `max_fallback_slope_multiplier`: caps boundary and sequential fallback rise; default `1.5`.
+- `observed_center_weight`: weight retained from the visible blurred-feature center versus the neighboring path center; default `0.25`.
+- `max_extrapolation_fraction`: maximum boundary extrapolation across the full x-range as a fraction of the y-range; default `0.15`.
 
 ## Adaptive smoothing
 
@@ -108,10 +115,16 @@ Smoothing defaults to `balanced` and is applied to both point centers and curve 
 - `flat_slope_lambda`: extra slope penalty for a nearly constant series; default `35`.
 - `inferred_weight`: relative evidence weight of inferred samples; default `0.35`.
 - `max_shift_px`: maximum smoothing displacement; defaults to `5` for points and `8` for curves. Clear observations use a tighter confidence-scaled limit.
+- `manual_kind`: `auto`, `points`, or `curve`; `auto` treats a manual series with at least eight samples as a curve.
+- `manual_default_confidence`: confidence assigned when a manual row does not provide one; default `0.78`, so manual clicks remain evidence but are not frozen.
+- `monotonic`: `auto`, `increasing`, `decreasing`, or `off`. `auto` removes small reversals only when the full series has strong rank-order evidence.
+- `monotonic_correlation`: minimum absolute rank correlation for automatic monotonic correction; default `0.82`.
 
 ## Manual observations
 
 The `manual` mode accepts a CSV containing at minimum `pixel_x,pixel_y`. Optional columns are passed through, including `series`, `point_id`, `pixel_x_low`, `pixel_x_high`, `pixel_y_low`, `pixel_y_high`, `pixel_uncertainty_x`, `pixel_uncertainty_y`, `inferred`, `confidence`, `method`, and `notes`.
+
+Manual rows are grouped by `series`, smoothed, and optionally monotonic-corrected before output. The overlay is then regenerated from the final CSV values, not from the original manual pixels.
 
 ```powershell
 python scripts/digitize.py manual --config calibration.json --input observations.csv --output recovered.csv

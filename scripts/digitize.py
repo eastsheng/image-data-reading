@@ -242,7 +242,7 @@ def write_csv(
     detailed: bool = False,
     config: dict[str, Any] | None = None,
     use_expected_x: bool = True,
-) -> None:
+) -> pd.DataFrame:
     if not records:
         fail("No values were extracted; adjust calibration/segmentation or use manual mode")
     full_frame = pd.DataFrame([complete_record(record) for record in records], columns=OUTPUT_COLUMNS)
@@ -253,6 +253,7 @@ def write_csv(
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(path, index=False, encoding="utf-8")
+    return frame
 
 
 def write_overlay(image: np.ndarray, path: str | None) -> None:
@@ -262,6 +263,38 @@ def write_overlay(image: np.ndarray, path: str | None) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(destination), image):
         fail(f"Could not write overlay: {path}")
+
+
+def final_csv_overlay(
+    image: np.ndarray,
+    frame: pd.DataFrame,
+    bbox: tuple[int, int, int, int],
+    config: dict[str, Any],
+) -> np.ndarray:
+    """Render QA marks only from coordinates present in the final CSV frame."""
+    overlay = image.copy()
+    cv2.rectangle(overlay, (bbox[0], bbox[1]), (bbox[2], bbox[3]), (70, 200, 70), 1)
+    if {"series", "x", "y"}.issubset(frame.columns):
+        groups = [(str(name), group) for name, group in frame.groupby("series", sort=False)]
+    else:
+        error_suffixes = ("_y_low", "_y_high", "_x_low", "_x_high")
+        groups = [(column, frame[["x", column]].rename(columns={column: "y"})) for column in frame.columns if column != "x" and not column.endswith(error_suffixes)]
+    palette = [(0, 255, 0), (255, 160, 0), (255, 0, 255), (0, 220, 255), (255, 255, 0)]
+    for series_index, (_, group) in enumerate(groups):
+        pixels: list[tuple[int, int]] = []
+        for _, row in group.iterrows():
+            if pd.isna(row.get("x")) or pd.isna(row.get("y")):
+                continue
+            pixels.append((
+                int(round(x_value_to_pixel(float(row["x"]), bbox, config))),
+                int(round(y_value_to_pixel(float(row["y"]), bbox, config))),
+            ))
+        color = palette[series_index % len(palette)]
+        if len(pixels) >= 2:
+            cv2.polylines(overlay, [np.asarray(pixels, dtype=np.int32)], False, color, 1, cv2.LINE_AA)
+        for px, py in pixels:
+            cv2.circle(overlay, (px, py), 3, color, 1)
+    return overlay
 
 
 def hex_to_bgr(value: str) -> np.ndarray:
@@ -376,6 +409,30 @@ def split_component(points_yx: np.ndarray, count: int) -> list[tuple[float, floa
     return sorted([(float(x), float(y)) for x, y in centers], key=lambda pair: (pair[0], pair[1]))
 
 
+def component_geometric_center(component_mask: np.ndarray, points_yx: np.ndarray, marker_diameter: float) -> tuple[float, float]:
+    """Return the center of a large marker, not its darkest or outer-edge pixel."""
+    y0, x0 = points_yx.min(axis=0)
+    y1, x1 = points_yx.max(axis=0)
+    roi = (component_mask[y0:y1 + 1, x0:x1 + 1] > 0).astype(np.uint8)
+    fill_ratio = float(np.count_nonzero(roi)) / max(float(roi.size), 1.0)
+    distance_map = cv2.distanceTransform(roi, cv2.DIST_L2, 5)
+    peak = float(distance_map.max())
+    # A filled marker has a meaningful inscribed-radius peak that is resistant
+    # to a thin attached line. Hollow/outline markers instead use the centroid
+    # of their complete symmetric shape.
+    if fill_ratio >= 0.35 and peak >= max(1.5, marker_diameter * 0.18):
+        peak_pixels = np.argwhere(distance_map >= peak * 0.98)
+        center_y, center_x = peak_pixels.mean(axis=0)
+        return float(x0 + center_x), float(y0 + center_y)
+    center_y, center_x = points_yx.mean(axis=0)
+    return float(center_x), float(center_y)
+
+
+def stroke_center_y(cluster: np.ndarray) -> float:
+    """Center a thick stroke between its two visible boundaries."""
+    return 0.5 * (float(cluster.min()) + float(cluster.max()))
+
+
 def detect_point_pixels(
     image: np.ndarray,
     bbox: tuple[int, int, int, int],
@@ -421,7 +478,20 @@ def detect_point_pixels(
         estimated_count = 1
         if bool(detection.get("split_overlaps", True)) and area > expected_area * 1.55:
             estimated_count = max(1, min(int(detection.get("max_overlap_count", 8)), int(round(area / expected_area))))
-        centers = split_component(pixels, estimated_count)
+        component_left = int(stats[label, cv2.CC_STAT_LEFT])
+        component_top = int(stats[label, cv2.CC_STAT_TOP])
+        component_right = component_left + int(stats[label, cv2.CC_STAT_WIDTH]) - 1
+        component_bottom = component_top + int(stats[label, cv2.CC_STAT_HEIGHT]) - 1
+        plot_left, plot_top, plot_right, plot_bottom = bbox
+        touches_border = (
+            component_left <= plot_left or component_right >= plot_right
+            or component_top <= plot_top or component_bottom >= plot_bottom
+        )
+        centers = (
+            [component_geometric_center((labels == label).astype(np.uint8), pixels, marker_diameter)]
+            if estimated_count == 1 and not touches_border and bool(detection.get("center_large_marks", True))
+            else split_component(pixels, estimated_count)
+        )
         mean_distance = float(distance[labels == label].mean())
         color_score = math.exp(-mean_distance / max(tolerance, 1e-6))
         mean_margin = float(margin[labels == label].mean())
@@ -643,14 +713,14 @@ def recover_occluded_points(
         points.sort(key=lambda point: (point["pixel_x"], point["pixel_y"]))
 
 
-def regularize_slow_increase(
+def regularize_ambiguous_centers(
     samples: list[dict[str, Any]],
     config: dict[str, Any],
     bbox: tuple[int, int, int, int],
 ) -> None:
-    """Replace only uncertain oscillations with a conservative rising trend."""
+    """Place uncertain observations on the center of the supported local path."""
     settings = config.get("reconstruction", {})
-    if str(settings.get("fallback_trend", "slow_increase")).lower() in {"off", "none", "disabled"}:
+    if str(settings.get("fallback", settings.get("fallback_trend", "centerline"))).lower() in {"off", "none", "disabled"}:
         return
     if len(samples) < 2:
         return
@@ -680,15 +750,17 @@ def regularize_slow_increase(
     y_axis = config["y_axis"]
     y_span = abs(float(y_axis["max"]) - float(y_axis["min"]))
     x_span = max(float(np.ptp(xs)), 1e-12)
-    default_total_rise = float(settings.get("default_total_rise_fraction", 0.08)) * y_span
     slopes = []
     for left_index, right_index in zip(trusted[:-1], trusted[1:]):
         dx = xs[right_index] - xs[left_index]
         dy = ys[right_index] - ys[left_index]
-        if dx > 0 and dy > 0:
+        if dx > 0:
             slopes.append(dy / dx)
-    fallback_slope = float(np.median(slopes)) if slopes else default_total_rise / x_span
-    max_slope = float(settings.get("max_fallback_slope_multiplier", 1.5)) * max(fallback_slope, default_total_rise / x_span)
+    fallback_slope = float(np.median(slopes)) if slopes else 0.0
+    maximum_slope = float(settings.get("max_extrapolation_fraction", 0.15)) * y_span / x_span
+    fallback_slope = float(np.clip(fallback_slope, -maximum_slope, maximum_slope))
+    observed_weight = float(np.clip(settings.get("observed_center_weight", 0.25), 0.0, 1.0))
+    original_y = ys.copy()
 
     for index in np.flatnonzero(uncertain):
         left_candidates = trusted[trusted < index]
@@ -696,38 +768,24 @@ def regularize_slow_increase(
         left_index = int(left_candidates[-1]) if len(left_candidates) else None
         right_index = int(right_candidates[0]) if len(right_candidates) else None
         if left_index is not None and right_index is not None:
-            if ys[right_index] >= ys[left_index]:
-                fraction = (xs[index] - xs[left_index]) / max(xs[right_index] - xs[left_index], 1e-12)
-                estimate = ys[left_index] + fraction * (ys[right_index] - ys[left_index])
-            else:
-                # Preserve a visible falling endpoint without inventing a hidden
-                # oscillation: hold the uncertain interior near the left anchor.
-                estimate = ys[left_index]
+            fraction = (xs[index] - xs[left_index]) / max(xs[right_index] - xs[left_index], 1e-12)
+            path_center = ys[left_index] + fraction * (ys[right_index] - ys[left_index])
         elif left_index is not None:
-            estimate = ys[left_index] + min(fallback_slope, max_slope) * (xs[index] - xs[left_index])
+            path_center = ys[left_index] + fallback_slope * (xs[index] - xs[left_index])
         elif right_index is not None:
-            estimate = ys[right_index] - min(fallback_slope, max_slope) * (xs[right_index] - xs[index])
+            path_center = ys[right_index] - fallback_slope * (xs[right_index] - xs[index])
         else:
-            estimate = ys[0] + min(fallback_slope, max_slope) * (xs[index] - xs[0])
+            path_center = float(np.median(original_y))
+        estimate = (1.0 - observed_weight) * path_center + observed_weight * original_y[index]
         ys[index] = float(np.clip(estimate, min(float(y_axis["min"]), float(y_axis["max"])), max(float(y_axis["min"]), float(y_axis["max"]))))
-
-    # Within consecutive uncertain regions, prevent residual downward or sharp
-    # upward steps. Trusted measurements remain untouched.
-    for index in range(1, len(samples)):
-        if not uncertain[index]:
-            continue
-        dx = max(xs[index] - xs[index - 1], 0.0)
-        lower = ys[index - 1]
-        upper = lower + max_slope * dx
-        ys[index] = float(np.clip(ys[index], lower, upper))
     for index, sample in enumerate(samples):
         if not uncertain[index]:
             continue
         sample["pixel_y"] = float(np.clip(y_value_to_pixel(ys[index], bbox, config), bbox[1], bbox[3]))
         sample["inferred"] = True
         sample["confidence"] = min(float(sample.get("confidence", threshold)), threshold)
-        sample["method"] = "slow-rise-reconstruction"
-        sample["notes"] = "ambiguous or hidden value regularized to a conservative slowly rising trend"
+        sample["method"] = "centerline-reconstruction"
+        sample["notes"] = "ambiguous or hidden value estimated from the blurred feature center and neighboring path center"
 
 
 def smooth_series_samples(
@@ -797,6 +855,38 @@ def smooth_series_samples(
             sample["notes"] = "; ".join(filter(None, [previous_note, "confidence-weighted smooth fit"]))
 
 
+def enforce_auto_monotonic(samples: list[dict[str, Any]], config: dict[str, Any], bbox: tuple[int, int, int, int]) -> None:
+    """Remove tiny reversals when the whole recovered series is clearly monotonic."""
+    setting = str(config.get("smoothing", {}).get("monotonic", "auto")).lower()
+    if setting in {"off", "none", "disabled"} or len(samples) < 4:
+        return
+    samples.sort(key=lambda sample: float(sample["pixel_x"]))
+    x = np.array([float(sample["pixel_x"]) for sample in samples])
+    y = np.array([float(sample["pixel_y"]) for sample in samples])
+    rank_x = np.argsort(np.argsort(x)).astype(float)
+    rank_y = np.argsort(np.argsort(y)).astype(float)
+    rank_correlation = float(np.corrcoef(rank_x, rank_y)[0, 1])
+    minimum_correlation = float(config.get("smoothing", {}).get("monotonic_correlation", 0.82))
+    if setting == "increasing":
+        direction = -1
+    elif setting == "decreasing":
+        direction = 1
+    elif abs(rank_correlation) >= minimum_correlation:
+        direction = 1 if rank_correlation > 0 else -1
+    else:
+        return
+    transformed = direction * y
+    corrected = np.maximum.accumulate(transformed)
+    y_corrected = direction * corrected
+    for index, sample in enumerate(samples):
+        if abs(y_corrected[index] - y[index]) < 1e-9:
+            continue
+        sample["pixel_y"] = float(np.clip(y_corrected[index], bbox[1], bbox[3]))
+        sample["pixel_uncertainty_y"] = max(float(sample.get("pixel_uncertainty_y", sample.get("uy", 0.5))), abs(y_corrected[index] - y[index]))
+        previous_note = str(sample.get("notes", "")).strip()
+        sample["notes"] = "; ".join(filter(None, [previous_note, "small reversal removed from globally monotonic series"]))
+
+
 def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
     config = load_json(args.config)
     image = read_image(args.image)
@@ -815,7 +905,7 @@ def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
     recover_occluded_points(points_by_series, classifications, config, bbox, detection)
     for series_index, series in enumerate(config["series"]):
         points = points_by_series[series_index]
-        regularize_slow_increase(points, config, bbox)
+        regularize_ambiguous_centers(points, config, bbox)
         smooth_series_samples(points, config, bbox, "points")
         # Point cleanup removes thin stems. Error bars use the exclusive raw
         # mask so a similar-color neighboring series cannot donate a stem.
@@ -939,14 +1029,14 @@ def run_curve(args: argparse.Namespace) -> None:
             else:
                 predicted_y = None
             def cluster_score(cluster: np.ndarray) -> float:
-                center = float(np.median(cluster))
+                center = stroke_center_y(cluster)
                 color_cost = float(np.mean(distance[cluster, px])) / max(tolerance, 1.0)
                 continuity_cost = 0.0 if predicted_y is None else abs(center - predicted_y) / max(max_jump, 1.0)
                 separation = float(np.mean(margin[cluster, px]))
                 ambiguity_cost = 0.0 if not np.isfinite(separation) else max(0.0, effective_margin - separation) / max(effective_margin, 1.0)
                 return continuity_cost + 0.35 * color_cost + 0.25 * ambiguity_cost - 0.02 * min(len(cluster), 8)
             chosen = min(clusters, key=cluster_score)
-            py = float(np.median(chosen))
+            py = stroke_center_y(chosen)
             if predicted_y is not None and abs(py - predicted_y) > max_jump and continuity_resolved:
                 continue
             recent.append((float(px), py))
@@ -960,7 +1050,7 @@ def run_curve(args: argparse.Namespace) -> None:
                 "pixel_x": float(px), "pixel_y": py,
                 "uy": max(0.5, (chosen.max() - chosen.min() + 1) / 2),
                 "confidence": confidence, "inferred": False,
-                "method": "continuity-color-resolution" if continuity_resolved else "ridge-track",
+                "method": "continuity-color-resolution" if continuity_resolved else "stroke-centerline",
                 "notes": "near-color pixels assigned by local path continuity" if continuity_resolved else "",
             })
         expanded: list[dict[str, Any]] = []
@@ -976,7 +1066,7 @@ def run_curve(args: argparse.Namespace) -> None:
                     py = sample["pixel_y"] + fraction * (following["pixel_y"] - sample["pixel_y"])
                     expanded.append({"pixel_x": float(px), "pixel_y": float(py), "uy": max(sample["uy"], following["uy"], 1.5), "confidence": min(sample["confidence"], following["confidence"]) * 0.72, "inferred": True, "method": "gap-interpolation", "notes": "short masked gap interpolated between visible curve segments"})
         expanded.sort(key=lambda sample: sample["pixel_x"])
-        regularize_slow_increase(expanded, config, bbox)
+        regularize_ambiguous_centers(expanded, config, bbox)
         smooth_series_samples(expanded, config, bbox, "curve")
         for index, sample in enumerate(expanded, 1):
             record = base_record(config, args.image)
@@ -1004,8 +1094,6 @@ def run_manual(args: argparse.Namespace) -> None:
     image = read_image(args.image) if args.image else None
     if image is not None:
         bbox = validate_bbox(config["plot_bbox"], image)
-        overlay = image.copy()
-        cv2.rectangle(overlay, (bbox[0], bbox[1]), (bbox[2], bbox[3]), (70, 200, 70), 1)
     records: list[dict[str, Any]] = []
     for index, row in frame.iterrows():
         source = args.image or str(row.get("source_file", ""))
@@ -1019,7 +1107,7 @@ def run_manual(args: argparse.Namespace) -> None:
         add_xy(record, px, py, bbox, config, ux, uy)
         record.setdefault("point_id", index + 1)
         record.setdefault("inferred", False)
-        record.setdefault("confidence", 0.95 if not bool(record["inferred"]) else 0.6)
+        record.setdefault("confidence", float(config.get("smoothing", {}).get("manual_default_confidence", 0.78)) if not bool(record["inferred"]) else 0.6)
         record.setdefault("method", "manual-pixel")
         for prefix, axis_index in (("x", 0), ("y", 1)):
             low_name, high_name = f"pixel_{prefix}_low", f"pixel_{prefix}_high"
@@ -1030,12 +1118,28 @@ def run_manual(args: argparse.Namespace) -> None:
                     values = [pixel_to_xy(px, float(row[low_name]), bbox, config)[1], pixel_to_xy(px, float(row[high_name]), bbox, config)[1]]
                 record[f"{prefix}_low"], record[f"{prefix}_high"] = sorted(values)
         records.append(record)
-        if image is not None:
-            color = (0, 165, 255) if bool(record.get("inferred", False)) else (0, 255, 0)
-            cv2.circle(overlay, (int(round(px)), int(round(py))), 4, color, 1)
-    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
+
+    for series_name in dict.fromkeys(str(record.get("series", "series")) for record in records):
+        series_records = [record for record in records if str(record.get("series", "series")) == series_name]
+        samples = [{
+            "pixel_x": float(record["pixel_x"]), "pixel_y": float(record["pixel_y"]),
+            "pixel_uncertainty_y": float(record.get("pixel_uncertainty_y", 0.5)),
+            "confidence": float(record.get("confidence", 0.78)),
+            "inferred": bool(record.get("inferred", False)), "method": str(record.get("method", "manual-pixel")),
+            "notes": str(record.get("notes", "")), "_record": record,
+        } for record in series_records]
+        manual_kind = str(config.get("smoothing", {}).get("manual_kind", "auto")).lower()
+        smoothing_mode = "curve" if manual_kind == "curve" or (manual_kind == "auto" and len(samples) >= 8) else "points"
+        smooth_series_samples(samples, config, bbox, smoothing_mode)
+        enforce_auto_monotonic(samples, config, bbox)
+        for sample in samples:
+            record = sample["_record"]
+            add_xy(record, sample["pixel_x"], sample["pixel_y"], bbox, config, float(record.get("pixel_uncertainty_x", 0.5)), float(sample.get("pixel_uncertainty_y", 0.5)))
+            record["notes"] = sample.get("notes", "")
+
+    final_frame = write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
     if image is not None:
-        write_overlay(overlay, args.overlay)
+        write_overlay(final_csv_overlay(image, final_frame, bbox, config), args.overlay)
 
 
 def median_color(block: np.ndarray) -> np.ndarray:
