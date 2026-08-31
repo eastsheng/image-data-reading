@@ -37,7 +37,7 @@ Locate the central marker, then search locally for a collinear stem and perpendi
 
 Sample the colorbar along its clean center stripe and preserve its nonlinear or discrete mapping. Match in Lab space. Use cell medians to resist text and contour pixels. Detect out-of-palette colors by their distance to the colorbar and leave those cells blank or lower confidence.
 
-For discrete colorbars, each color represents a bin; export `z_low,z_high`. For continuous bars, estimate `z` by interpolation along the colorbar. Colors at clipped endpoints only establish `z <= min` or `z >= max` when over/under-range behavior is shown.
+For discrete colorbars, each color represents a bin; export `z_low,z_high`. For continuous bars, estimate `z` by interpolation along the colorbar. Colors outside the calibrated palette must produce an empty `z`, not a forced nearest-color value. Colors at clipped endpoints only establish `z <= min` or `z >= max` when over/under-range behavior is shown.
 
 ## Blur and compression
 
@@ -46,6 +46,9 @@ Use several views: original, gently denoised, contrast-enhanced, and 2–4x resa
 ## Independent checks
 
 - Generate the QA overlay only after the final CSV exists, by mapping those exact CSV values back to pixels. A pre-edit or pre-smoothing overlay is not valid final QA.
+- Inspect the final overlay at high zoom: each point must sit at the marker center, each recovered curve must follow the stroke centerline, error caps must match their visible endpoints, and a consistent offset indicates calibration—not extraction—error.
+- Compare detected counts with the expected x-grid and reject isolated same-color components in legends, labels, watermarks, or inset panels.
+- Check component area, width, height, compactness, and continuity before accepting color-matched pixels as markers or curves.
 - axis tick reprojection;
 - expected marker count and x ordering;
 - reverse mapping CSV values to pixels;

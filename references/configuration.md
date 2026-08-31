@@ -1,6 +1,6 @@
 # Digitizer configuration
 
-The helper uses JSON so calibration and detection decisions remain auditable.
+The helper uses JSON so calibration and detection decisions remain auditable. Every axis requires finite, different `min` and `max` values; logarithmic limits must be positive.
 
 ## Common plot configuration
 
@@ -38,10 +38,17 @@ The helper uses JSON so calibration and detection decisions remain auditable.
     "flat_slope_lambda": 35,
     "max_shift_px": 5
   },
+  "overlay": {
+    "connect_points": false
+  },
   "detection": {
     "blur_px": 1.0,
     "color_margin": 6,
     "center_large_marks": true,
+    "exclude_bboxes": [[820, 70, 1020, 180]],
+    "minimum_output_confidence": 0.40,
+    "max_marker_area_ratio": 3.0,
+    "max_marker_extent_ratio": 2.4,
     "min_area_px": 8,
     "curve_step_px": 4,
     "max_gap_px": 12
@@ -52,6 +59,17 @@ The helper uses JSON so calibration and detection decisions remain auditable.
 `plot_bbox` is `[left, top, right, bottom]` at the inner data rectangle in original-image pixels. Supported axis scales are `linear`, `log10`, and `ln`. Add `"reversed": true` when an axis runs in reverse.
 
 Colors are RGB hex values sampled from the series. `tolerance` is approximate Euclidean distance in OpenCV Lab space. Start around 20–35 for clean images and increase cautiously for compression or antialiasing. A large tolerance can absorb axes, labels, or neighboring series.
+
+## Preventing extra detections
+
+- `detection.exclude_bboxes`: image-pixel rectangles `[left, top, right, bottom]` covering legends, text, watermarks, or inset graphics that must never become data.
+- `series[].exclude_bboxes`: exclusions applying only to one color series.
+- `series[].valid_x_range` / `valid_y_range`: calibrated data-coordinate limits where that series may exist.
+- `minimum_output_confidence`: lowest confidence allowed into the CSV; default `0.40`.
+- `max_marker_area_ratio`: largest per-marker component area relative to the expected circular marker area; default `3.0`.
+- `max_marker_extent_ratio`: largest single component width or height relative to `marker_diameter_px`; default `2.4`.
+
+Use exclusion boxes for known non-data graphics instead of repeatedly tightening the color tolerance until real blurred pixels disappear. For sampled plots, also provide `sampling.expected_x`; unaligned fragments can then be rejected rather than exported as extra points.
 
 `center_large_marks` defaults to `true`. Filled large markers use the peak of their interior distance map, while hollow markers use their complete-shape centroid. Thick curve columns use the midpoint of their visible upper and lower boundaries. These centers are calculated before smoothing and axis conversion.
 
@@ -142,6 +160,8 @@ The point detector removes thin connecting lines with a marker-sized morphologic
 
 CSV output is value-only and wide by default. Shared-x plots are exported as `x,<series 1>,<series 1 errors>,<series 2>,...`. Add `--details` only when the original diagnostic long table is explicitly needed.
 
+When `--overlay` is provided, the helper writes the CSV first and then reprojects that exact final table onto the source image. `overlay.connect_points` defaults to `false` for `points`/`errorbars`, is always enabled for `curve`, and defaults to `true` for dense `manual` traces. The final overlay includes error-bar endpoints; it is not an intermediate segmentation preview.
+
 ## Heatmap configuration
 
 ```json
@@ -160,7 +180,7 @@ CSV output is value-only and wide by default. Shared-x plots are exported as `x,
 }
 ```
 
-For a horizontal colorbar, set `colorbar_low_at` to `left` or `right`; for a vertical colorbar, use `top` or `bottom`. The helper samples the central colorbar stripe and maps each grid cell's median Lab color to its nearest colorbar sample. Inspect the overlay and confidence values because contours, text, and clipping can corrupt nearest-color matching.
+For a horizontal colorbar, set `colorbar_low_at` to `left` or `right`; for a vertical colorbar, use `top` or `bottom`. The helper samples the central colorbar stripe and maps each grid cell's median Lab color to its nearest colorbar sample. Cells farther than `color_tolerance` from the palette are exported with an empty `z`, because contours, text, and annotations must not be converted into fabricated values.
 
 ## Dependency and smoke check
 

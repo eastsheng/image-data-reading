@@ -28,6 +28,49 @@ OUTPUT_COLUMNS = [
     "axis_scale_y",
 ]
 
+
+def as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "y"}:
+            return True
+        if normalized in {"false", "0", "no", "n", ""}:
+            return False
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return False
+    return bool(value)
+
+
+def finite_nonnegative(value: Any, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if np.isfinite(number) and number >= 0 else default
+
+
+def optional_finite(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def validate_axis(axis: dict[str, Any], name: str = "axis") -> None:
+    if not isinstance(axis, dict) or "min" not in axis or "max" not in axis:
+        fail(f"{name} requires numeric min and max")
+    minimum, maximum = float(axis["min"]), float(axis["max"])
+    if not np.isfinite(minimum) or not np.isfinite(maximum) or minimum == maximum:
+        fail(f"{name} min and max must be finite and different")
+    scale = str(axis.get("scale", "linear")).lower()
+    if scale not in {"linear", "log10", "ln", "loge"}:
+        fail(f"Unsupported {name} scale: {scale}")
+    if scale in {"log10", "ln", "loge"} and (minimum <= 0 or maximum <= 0):
+        fail(f"{name} logarithmic limits must be positive")
+
 def fail(message: str) -> None:
     raise ValueError(message)
 
@@ -62,6 +105,7 @@ def validate_bbox(bbox: Iterable[float], image: np.ndarray | None = None) -> tup
 
 
 def axis_value(fraction: float, axis: dict[str, Any]) -> float:
+    validate_axis(axis)
     fraction = float(np.clip(fraction, 0.0, 1.0))
     if axis.get("reversed", False):
         fraction = 1.0 - fraction
@@ -82,6 +126,7 @@ def axis_value(fraction: float, axis: dict[str, Any]) -> float:
 
 
 def axis_fraction(value: float, axis: dict[str, Any]) -> float:
+    validate_axis(axis)
     minimum = float(axis["min"])
     maximum = float(axis["max"])
     scale = str(axis.get("scale", "linear")).lower()
@@ -150,7 +195,7 @@ def complete_record(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def record_score(record: dict[str, Any]) -> tuple[int, float]:
-    inferred = str(record.get("inferred", False)).lower() in {"true", "1"}
+    inferred = as_bool(record.get("inferred", False))
     try:
         confidence = float(record.get("confidence", 0.0))
     except (TypeError, ValueError):
@@ -165,7 +210,7 @@ def core_data_frame(
 ) -> pd.DataFrame:
     """Return only plot values: a shared x column and one column per series."""
     config = config or {}
-    has_z = any(record.get("z", "") not in {"", None} and not pd.isna(record.get("z")) for record in records)
+    has_z = any(record.get("row", "") not in {"", None} or record.get("column", "") not in {"", None} for record in records) or any(record.get("z", "") not in {"", None} and not pd.isna(record.get("z")) for record in records)
     if has_z:
         columns = ["x", "y", "z"]
         for name in ("z_low", "z_high"):
@@ -270,30 +315,74 @@ def final_csv_overlay(
     frame: pd.DataFrame,
     bbox: tuple[int, int, int, int],
     config: dict[str, Any],
+    connect: bool = True,
 ) -> np.ndarray:
     """Render QA marks only from coordinates present in the final CSV frame."""
     overlay = image.copy()
     cv2.rectangle(overlay, (bbox[0], bbox[1]), (bbox[2], bbox[3]), (70, 200, 70), 1)
     if {"series", "x", "y"}.issubset(frame.columns):
-        groups = [(str(name), group) for name, group in frame.groupby("series", sort=False)]
+        groups = [(str(name), group.copy()) for name, group in frame.groupby("series", sort=False)]
     else:
         error_suffixes = ("_y_low", "_y_high", "_x_low", "_x_high")
-        groups = [(column, frame[["x", column]].rename(columns={column: "y"})) for column in frame.columns if column != "x" and not column.endswith(error_suffixes)]
+        groups = []
+        for column in frame.columns:
+            if column == "x" or column.endswith(error_suffixes):
+                continue
+            group = frame[["x", column]].rename(columns={column: "y"}).copy()
+            for suffix in error_suffixes:
+                source = f"{column}{suffix}"
+                if source in frame.columns:
+                    group[suffix.lstrip("_")] = frame[source]
+            groups.append((column, group))
     palette = [(0, 255, 0), (255, 160, 0), (255, 0, 255), (0, 220, 255), (255, 255, 0)]
     for series_index, (_, group) in enumerate(groups):
         pixels: list[tuple[int, int]] = []
-        for _, row in group.iterrows():
-            if pd.isna(row.get("x")) or pd.isna(row.get("y")):
+        valid_rows: list[pd.Series] = []
+        for _, row in group.sort_values("x", kind="stable").iterrows():
+            x_value, y_value = optional_finite(row.get("x")), optional_finite(row.get("y"))
+            if x_value is None or y_value is None:
                 continue
             pixels.append((
-                int(round(x_value_to_pixel(float(row["x"]), bbox, config))),
-                int(round(y_value_to_pixel(float(row["y"]), bbox, config))),
+                int(round(x_value_to_pixel(x_value, bbox, config))),
+                int(round(y_value_to_pixel(y_value, bbox, config))),
             ))
+            valid_rows.append(row)
         color = palette[series_index % len(palette)]
-        if len(pixels) >= 2:
+        if connect and len(pixels) >= 2:
+            cv2.polylines(overlay, [np.asarray(pixels, dtype=np.int32)], False, (255, 255, 255), 3, cv2.LINE_AA)
             cv2.polylines(overlay, [np.asarray(pixels, dtype=np.int32)], False, color, 1, cv2.LINE_AA)
-        for px, py in pixels:
+        for (px, py), row in zip(pixels, valid_rows):
+            y_low, y_high = optional_finite(row.get("y_low")), optional_finite(row.get("y_high"))
+            if y_low is not None and y_high is not None:
+                p_low = int(round(y_value_to_pixel(y_low, bbox, config)))
+                p_high = int(round(y_value_to_pixel(y_high, bbox, config)))
+                cv2.line(overlay, (px, p_low), (px, p_high), color, 1)
+                cv2.line(overlay, (px - 3, p_low), (px + 3, p_low), color, 1)
+                cv2.line(overlay, (px - 3, p_high), (px + 3, p_high), color, 1)
+            x_low, x_high = optional_finite(row.get("x_low")), optional_finite(row.get("x_high"))
+            if x_low is not None and x_high is not None:
+                p_low = int(round(x_value_to_pixel(x_low, bbox, config)))
+                p_high = int(round(x_value_to_pixel(x_high, bbox, config)))
+                cv2.line(overlay, (p_low, py), (p_high, py), color, 1)
             cv2.circle(overlay, (px, py), 3, color, 1)
+    return overlay
+
+
+def final_heatmap_overlay(image: np.ndarray, frame: pd.DataFrame, bbox: tuple[int, int, int, int], config: dict[str, Any]) -> np.ndarray:
+    """Mark accepted and rejected final heatmap cells on the source image."""
+    overlay = image.copy()
+    cv2.rectangle(overlay, (bbox[0], bbox[1]), (bbox[2], bbox[3]), (70, 200, 70), 1)
+    for _, row in frame.iterrows():
+        x_value, y_value = optional_finite(row.get("x")), optional_finite(row.get("y"))
+        if x_value is None or y_value is None:
+            continue
+        px = int(round(x_value_to_pixel(x_value, bbox, config)))
+        py = int(round(y_value_to_pixel(y_value, bbox, config)))
+        if optional_finite(row.get("z")) is None:
+            cv2.line(overlay, (px - 2, py - 2), (px + 2, py + 2), (0, 0, 255), 1)
+            cv2.line(overlay, (px - 2, py + 2), (px + 2, py - 2), (0, 0, 255), 1)
+        else:
+            cv2.circle(overlay, (px, py), 1, (0, 255, 0), -1)
     return overlay
 
 
@@ -348,6 +437,7 @@ def exclusive_series_masks(
     bbox: tuple[int, int, int, int],
     series_list: list[dict[str, Any]],
     detection: dict[str, Any],
+    config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Assign each strong pixel to one series and retain ambiguous candidates.
 
@@ -388,6 +478,34 @@ def exclusive_series_masks(
         candidate[top:bottom + 1, left:right + 1] = candidate_crop.astype(np.uint8) * 255
         distance[top:bottom + 1, left:right + 1] = distances[index]
         margin[top:bottom + 1, left:right + 1] = ownership_margin
+        exclusion_boxes = list(detection.get("exclude_bboxes", [])) + list(series.get("exclude_bboxes", []))
+        for box in exclusion_boxes:
+            ex_left, ex_top, ex_right, ex_bottom = validate_bbox(box)
+            ex_left, ex_right = max(0, ex_left), min(image.shape[1] - 1, ex_right)
+            ex_top, ex_bottom = max(0, ex_top), min(image.shape[0] - 1, ex_bottom)
+            mask[ex_top:ex_bottom + 1, ex_left:ex_right + 1] = 0
+            candidate[ex_top:ex_bottom + 1, ex_left:ex_right + 1] = 0
+        valid_x = series.get("valid_x_range")
+        valid_y = series.get("valid_y_range")
+        if valid_x is not None or valid_y is not None:
+            if config is None:
+                fail("valid_x_range/valid_y_range require calibrated axis configuration")
+            allowed_left, allowed_right = left, right
+            allowed_top, allowed_bottom = top, bottom
+            if valid_x is not None:
+                if len(valid_x) != 2:
+                    fail("series.valid_x_range must contain [min, max]")
+                x_pixels = sorted(x_value_to_pixel(float(value), bbox, config) for value in valid_x)
+                allowed_left, allowed_right = int(math.floor(x_pixels[0])), int(math.ceil(x_pixels[1]))
+            if valid_y is not None:
+                if len(valid_y) != 2:
+                    fail("series.valid_y_range must contain [min, max]")
+                y_pixels = sorted(y_value_to_pixel(float(value), bbox, config) for value in valid_y)
+                allowed_top, allowed_bottom = int(math.floor(y_pixels[0])), int(math.ceil(y_pixels[1]))
+            allowed = np.zeros(mask.shape, dtype=np.uint8)
+            allowed[max(top, allowed_top):min(bottom, allowed_bottom) + 1, max(left, allowed_left):min(right, allowed_right) + 1] = 1
+            mask[allowed == 0] = 0
+            candidate[allowed == 0] = 0
         results.append({
             "mask": mask,
             "candidate": candidate,
@@ -482,6 +600,15 @@ def detect_point_pixels(
         component_top = int(stats[label, cv2.CC_STAT_TOP])
         component_right = component_left + int(stats[label, cv2.CC_STAT_WIDTH]) - 1
         component_bottom = component_top + int(stats[label, cv2.CC_STAT_HEIGHT]) - 1
+        component_width = int(stats[label, cv2.CC_STAT_WIDTH])
+        component_height = int(stats[label, cv2.CC_STAT_HEIGHT])
+        per_marker_area = area / max(estimated_count, 1)
+        maximum_area_ratio = float(detection.get("max_marker_area_ratio", 3.0))
+        maximum_extent_ratio = float(detection.get("max_marker_extent_ratio", 2.4))
+        if per_marker_area > expected_area * maximum_area_ratio:
+            continue
+        if estimated_count == 1 and max(component_width, component_height) > marker_diameter * maximum_extent_ratio:
+            continue
         plot_left, plot_top, plot_right, plot_bottom = bbox
         touches_border = (
             component_left <= plot_left or component_right >= plot_right
@@ -863,9 +990,9 @@ def enforce_auto_monotonic(samples: list[dict[str, Any]], config: dict[str, Any]
     samples.sort(key=lambda sample: float(sample["pixel_x"]))
     x = np.array([float(sample["pixel_x"]) for sample in samples])
     y = np.array([float(sample["pixel_y"]) for sample in samples])
-    rank_x = np.argsort(np.argsort(x)).astype(float)
-    rank_y = np.argsort(np.argsort(y)).astype(float)
-    rank_correlation = float(np.corrcoef(rank_x, rank_y)[0, 1])
+    rank_x = pd.Series(x).rank(method="average").to_numpy(dtype=float)
+    rank_y = pd.Series(y).rank(method="average").to_numpy(dtype=float)
+    rank_correlation = float(np.corrcoef(rank_x, rank_y)[0, 1]) if np.std(rank_y) > 0 and np.std(rank_x) > 0 else 0.0
     minimum_correlation = float(config.get("smoothing", {}).get("monotonic_correlation", 0.82))
     if setting == "increasing":
         direction = -1
@@ -894,7 +1021,7 @@ def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
     if not config.get("series"):
         fail("points/errorbars modes require a non-empty series list")
     detection = config.get("detection", {})
-    classifications = exclusive_series_masks(image, bbox, config["series"], detection)
+    classifications = exclusive_series_masks(image, bbox, config["series"], detection, config)
     overlay = image.copy()
     cv2.rectangle(overlay, (bbox[0], bbox[1]), (bbox[2], bbox[3]), (70, 200, 70), 1)
     records: list[dict[str, Any]] = []
@@ -907,6 +1034,8 @@ def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
         points = points_by_series[series_index]
         regularize_ambiguous_centers(points, config, bbox)
         smooth_series_samples(points, config, bbox, "points")
+        minimum_confidence = float(detection.get("minimum_output_confidence", 0.40))
+        points[:] = [point for point in points if float(point.get("confidence", 0.0)) >= minimum_confidence or str(point.get("method", "")) == "shared-origin-reconstruction"]
         # Point cleanup removes thin stems. Error bars use the exclusive raw
         # mask so a similar-color neighboring series cannot donate a stem.
         mask = classifications[series_index]["mask"]
@@ -935,8 +1064,8 @@ def run_points(args: argparse.Namespace, errorbars: bool = False) -> None:
             if errorbars and record.get("x_low", "") != "":
                 x_pixels = record.pop("_error_x_pixels")
                 cv2.line(overlay, (x_pixels[0], int(round(py))), (x_pixels[1], int(round(py))), color, 1)
-    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
-    write_overlay(overlay, args.overlay)
+    final_frame = write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
+    write_overlay(final_csv_overlay(image, final_frame, bbox, config, bool(config.get("overlay", {}).get("connect_points", False))), args.overlay)
 
 
 def contiguous_run(values: np.ndarray, center: int) -> tuple[int, int] | None:
@@ -996,7 +1125,7 @@ def run_curve(args: argparse.Namespace) -> None:
     step = max(1, int(detection.get("curve_step_px", 3)))
     max_gap = max(step, int(detection.get("max_gap_px", 12)))
     max_jump = float(detection.get("max_curve_jump_px", 30.0))
-    classifications = exclusive_series_masks(image, bbox, config.get("series", []), detection)
+    classifications = exclusive_series_masks(image, bbox, config.get("series", []), detection, config)
     overlay = image.copy()
     cv2.rectangle(overlay, (bbox[0], bbox[1]), (bbox[2], bbox[3]), (70, 200, 70), 1)
     records: list[dict[str, Any]] = []
@@ -1068,6 +1197,8 @@ def run_curve(args: argparse.Namespace) -> None:
         expanded.sort(key=lambda sample: sample["pixel_x"])
         regularize_ambiguous_centers(expanded, config, bbox)
         smooth_series_samples(expanded, config, bbox, "curve")
+        minimum_confidence = float(detection.get("minimum_output_confidence", 0.40))
+        expanded = [sample for sample in expanded if float(sample.get("confidence", 0.0)) >= minimum_confidence]
         for index, sample in enumerate(expanded, 1):
             record = base_record(config, args.image)
             record.update({
@@ -1080,8 +1211,8 @@ def run_curve(args: argparse.Namespace) -> None:
             records.append(record)
             color = (0, 165, 255) if sample["inferred"] else (0, 255, 0)
             cv2.circle(overlay, (int(round(sample["pixel_x"])), int(round(sample["pixel_y"]))), 2, color, -1)
-    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config, False)
-    write_overlay(overlay, args.overlay)
+    final_frame = write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config, False)
+    write_overlay(final_csv_overlay(image, final_frame, bbox, config, True), args.overlay)
 
 
 def run_manual(args: argparse.Namespace) -> None:
@@ -1102,12 +1233,15 @@ def run_manual(args: argparse.Namespace) -> None:
             if column in frame.columns and pd.notna(row[column]):
                 record[column] = row[column]
         px, py = float(row["pixel_x"]), float(row["pixel_y"])
-        ux = float(row.get("pixel_uncertainty_x", 0.5))
-        uy = float(row.get("pixel_uncertainty_y", 0.5))
+        ux = finite_nonnegative(row.get("pixel_uncertainty_x", 0.5), 0.5)
+        uy = finite_nonnegative(row.get("pixel_uncertainty_y", 0.5), 0.5)
         add_xy(record, px, py, bbox, config, ux, uy)
+        record["_pixel_uncertainty_x"] = ux
+        record["_pixel_uncertainty_y"] = uy
         record.setdefault("point_id", index + 1)
         record.setdefault("inferred", False)
-        record.setdefault("confidence", float(config.get("smoothing", {}).get("manual_default_confidence", 0.78)) if not bool(record["inferred"]) else 0.6)
+        record["inferred"] = as_bool(record["inferred"])
+        record.setdefault("confidence", float(config.get("smoothing", {}).get("manual_default_confidence", 0.78)) if not record["inferred"] else 0.6)
         record.setdefault("method", "manual-pixel")
         for prefix, axis_index in (("x", 0), ("y", 1)):
             low_name, high_name = f"pixel_{prefix}_low", f"pixel_{prefix}_high"
@@ -1123,9 +1257,9 @@ def run_manual(args: argparse.Namespace) -> None:
         series_records = [record for record in records if str(record.get("series", "series")) == series_name]
         samples = [{
             "pixel_x": float(record["pixel_x"]), "pixel_y": float(record["pixel_y"]),
-            "pixel_uncertainty_y": float(record.get("pixel_uncertainty_y", 0.5)),
+            "pixel_uncertainty_y": float(record.get("_pixel_uncertainty_y", 0.5)),
             "confidence": float(record.get("confidence", 0.78)),
-            "inferred": bool(record.get("inferred", False)), "method": str(record.get("method", "manual-pixel")),
+            "inferred": as_bool(record.get("inferred", False)), "method": str(record.get("method", "manual-pixel")),
             "notes": str(record.get("notes", "")), "_record": record,
         } for record in series_records]
         manual_kind = str(config.get("smoothing", {}).get("manual_kind", "auto")).lower()
@@ -1134,12 +1268,12 @@ def run_manual(args: argparse.Namespace) -> None:
         enforce_auto_monotonic(samples, config, bbox)
         for sample in samples:
             record = sample["_record"]
-            add_xy(record, sample["pixel_x"], sample["pixel_y"], bbox, config, float(record.get("pixel_uncertainty_x", 0.5)), float(sample.get("pixel_uncertainty_y", 0.5)))
+            add_xy(record, sample["pixel_x"], sample["pixel_y"], bbox, config, float(record.get("_pixel_uncertainty_x", 0.5)), float(sample.get("pixel_uncertainty_y", 0.5)))
             record["notes"] = sample.get("notes", "")
 
     final_frame = write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
     if image is not None:
-        write_overlay(final_csv_overlay(image, final_frame, bbox, config), args.overlay)
+        write_overlay(final_csv_overlay(image, final_frame, bbox, config, bool(config.get("overlay", {}).get("connect_points", True))), args.overlay)
 
 
 def median_color(block: np.ndarray) -> np.ndarray:
@@ -1201,18 +1335,18 @@ def run_heatmap(args: argparse.Namespace) -> None:
             record = base_record(config, args.image)
             record.update({
                 "series": config.get("series_name", "heatmap"), "point_id": row_index * columns + column_index + 1,
-                "row": row_index, "column": column_index, "x": x_value, "y": y_value, "z": z_value,
+                "row": row_index, "column": column_index, "x": x_value, "y": y_value, "z": "" if distance > tolerance else z_value,
                 "uncertainty_x": abs(axis_value(float(np.clip(x_fraction + 0.5 / columns, 0, 1)), config["x_axis"]) - x_value),
                 "uncertainty_y": abs(axis_value(float(np.clip(y_fraction + 0.5 / rows, 0, 1)), config["y_axis"]) - y_value),
-                "uncertainty_z": max(abs(z_value - value) for value in z_neighbors),
+                "uncertainty_z": "" if distance > tolerance else max(abs(z_value - value) for value in z_neighbors),
                 "pixel_x": px, "pixel_y": py, "inferred": False, "confidence": confidence,
                 "method": "colorbar-nearest", "notes": "out-of-palette or annotation color" if distance > tolerance else "",
             })
             records.append(record)
             color = (0, 0, 255) if distance > tolerance else (0, 255, 0)
             cv2.circle(overlay, (int(round(px)), int(round(py))), 1, color, -1)
-    write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
-    write_overlay(overlay, args.overlay)
+    final_frame = write_csv(records, args.output, bool(getattr(args, "details", False) or config.get("output", {}).get("details", False)), config)
+    write_overlay(final_heatmap_overlay(image, final_frame, heat_bbox, config), args.overlay)
 
 
 def build_parser() -> argparse.ArgumentParser:

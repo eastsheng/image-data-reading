@@ -58,9 +58,36 @@ def main() -> None:
         assert abs(center_x - 45) <= 1.0 and abs(center_y - 42) <= 1.0, (center_x, center_y)
         assert digitize.stroke_center_y(np.arange(86, 105)) == 95.0
 
+        # Same-color annotations or legend markers inside the plot must be
+        # removable without changing the true series mask.
+        artifact = np.full((220, 320, 3), 255, dtype=np.uint8)
+        for x, y in [(60, 160), (140, 110), (220, 65), (265, 155)]:
+            cv2.circle(artifact, (x, y), 7, (0, 0, 255), -1)
+        artifact_path = root / "artifact.png"
+        cv2.imwrite(str(artifact_path), artifact)
+        artifact_config = {
+            "plot_bbox": [30, 20, 290, 195],
+            "x_axis": {"min": 0, "max": 10, "scale": "linear"},
+            "y_axis": {"min": 0, "max": 100, "scale": "linear"},
+            "series": [{"name": "red", "color": "#FF0000", "tolerance": 35, "marker_diameter_px": 14}],
+            "detection": {"min_area_px": 12, "exclude_bboxes": [[252, 142, 278, 170]]},
+        }
+        artifact_config_path = root / "artifact.json"
+        write_json(artifact_config_path, artifact_config)
+        artifact_csv = root / "artifact.csv"
+        digitize.run_points(Namespace(config=str(artifact_config_path), image=str(artifact_path), output=str(artifact_csv), overlay=str(root / "artifact-overlay.png")))
+        artifact_frame = assert_csv(artifact_csv, 3, ["x", "red"])
+        assert len(artifact_frame) == 3, "excluded same-color annotation was exported as data"
+
         points_csv = root / "points.csv"
         digitize.run_points(Namespace(config=str(chart_config_path), image=str(chart_path), output=str(points_csv), overlay=str(root / "points-overlay.png")))
-        assert_csv(points_csv, 3, ["x", "red"])
+        points_frame = assert_csv(points_csv, 3, ["x", "red"])
+        points_overlay = cv2.imread(str(root / "points-overlay.png"))
+        for _, row in points_frame.iterrows():
+            px = int(round(digitize.x_value_to_pixel(row["x"], (30, 20, 290, 195), chart_config)))
+            py = int(round(digitize.y_value_to_pixel(row["red"], (30, 20, 290, 195), chart_config)))
+            neighborhood = points_overlay[max(0, py - 4):py + 5, max(0, px - 4):px + 5]
+            assert np.any((neighborhood[:, :, 0] < 40) & (neighborhood[:, :, 2] < 40)), "point overlay was not rendered from final CSV"
 
         curve_csv = root / "curve.csv"
         digitize.run_curve(Namespace(config=str(chart_config_path), image=str(chart_path), output=str(curve_csv), overlay=str(root / "curve-overlay.png")))
@@ -70,8 +97,14 @@ def main() -> None:
         digitize.run_points(Namespace(config=str(chart_config_path), image=str(chart_path), output=str(bars_csv), overlay=str(root / "bars-overlay.png")), True)
         bars = assert_csv(bars_csv, 3, ["x", "red", "red_y_low", "red_y_high"])
         assert bars["red_y_low"].notna().sum() >= 3
+        bars_overlay = cv2.imread(str(root / "bars-overlay.png"))
+        bar_row = bars.dropna(subset=["red_y_low"]).iloc[0]
+        bar_px = int(round(digitize.x_value_to_pixel(bar_row["x"], (30, 20, 290, 195), chart_config)))
+        bar_py = int(round(digitize.y_value_to_pixel(bar_row["red_y_low"], (30, 20, 290, 195), chart_config)))
+        bar_neighborhood = bars_overlay[max(0, bar_py - 3):bar_py + 4, max(0, bar_px - 4):bar_px + 5]
+        assert np.any((bar_neighborhood[:, :, 0] < 40) & (bar_neighborhood[:, :, 2] < 40)), "final error bound missing from overlay"
 
-        observations = pd.DataFrame({"series": ["red"], "pixel_x": [130], "pixel_y": [115], "pixel_uncertainty_x": [1.0], "pixel_uncertainty_y": [1.0]})
+        observations = pd.DataFrame({"series": ["red"], "pixel_x": [130], "pixel_y": [115], "pixel_uncertainty_x": [3.0], "pixel_uncertainty_y": [4.0], "inferred": ["false"]})
         observations_path = root / "observations.csv"
         observations.to_csv(observations_path, index=False)
         manual_csv = root / "manual.csv"
@@ -82,6 +115,16 @@ def main() -> None:
         digitize.run_manual(Namespace(config=str(chart_config_path), input=str(observations_path), output=str(detailed_csv), image=str(chart_path), overlay=None, details=True))
         detailed = pd.read_csv(detailed_csv)
         assert set(digitize.OUTPUT_COLUMNS).issubset(detailed.columns)
+        assert not bool(detailed.iloc[0]["inferred"]), "string false was treated as inferred=true"
+        assert np.isclose(detailed.iloc[0]["confidence"], 0.78), "manual default confidence was not applied"
+        assert np.isclose(detailed.iloc[0]["uncertainty_x"], 3.0 * 10.0 / 260.0)
+        assert np.isclose(detailed.iloc[0]["uncertainty_y"], 4.0 * 100.0 / 175.0)
+
+        try:
+            digitize.axis_fraction(1.0, {"min": 1, "max": 1, "scale": "linear"})
+            raise AssertionError("degenerate axis was accepted")
+        except ValueError:
+            pass
 
         # Manual curve pixels must be smoothed before CSV output, and the QA
         # overlay must be rendered from those final values.
@@ -216,6 +259,7 @@ def main() -> None:
                 heatmap[y, x] = (int(255 * (1 - fraction)), 40, int(255 * fraction))
             fraction = 1 - (y - 20) / 160
             heatmap[y, 260:281] = (int(255 * (1 - fraction)), 40, int(255 * fraction))
+        heatmap[20:40, 30:50] = (0, 0, 0)
         heatmap_path = root / "heatmap.png"
         cv2.imwrite(str(heatmap_path), heatmap)
         heat_config = {
@@ -230,7 +274,14 @@ def main() -> None:
         write_json(heat_config_path, heat_config)
         heat_csv = root / "heat.csv"
         digitize.run_heatmap(Namespace(config=str(heat_config_path), image=str(heatmap_path), output=str(heat_csv), overlay=str(root / "heat-overlay.png")))
-        assert_csv(heat_csv, 80, ["x", "y", "z"])
+        heat_frame = assert_csv(heat_csv, 80, ["x", "y", "z"])
+        assert heat_frame["z"].isna().sum() >= 1, "out-of-palette heatmap cell was assigned a fabricated z value"
+        heat_overlay = cv2.imread(str(root / "heat-overlay.png"))
+        rejected = heat_frame[heat_frame["z"].isna()].iloc[0]
+        rejected_px = int(round(digitize.x_value_to_pixel(rejected["x"], (30, 20, 230, 180), heat_config)))
+        rejected_py = int(round(digitize.y_value_to_pixel(rejected["y"], (30, 20, 230, 180), heat_config)))
+        rejected_neighborhood = heat_overlay[max(0, rejected_py - 3):rejected_py + 4, max(0, rejected_px - 3):rejected_px + 4]
+        assert np.any((rejected_neighborhood[:, :, 2] > 200) & (rejected_neighborhood[:, :, 1] < 60)), "rejected heatmap cell missing from overlay"
 
     print("All image-data-reading smoke tests passed")
 
